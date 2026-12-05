@@ -33,7 +33,7 @@ Please report problems as issues ([what to include](docs/troubleshooting.md#repo
 | GTX 10 (Pascal) | ✅ (⚠️ `--native-gl on` crashes on some textures) | ⚪ | ❌ |
 | GTX 900 / 750 (Maxwell) | ⚠️ some GL tests fail | ⚪ | ❌ |
 | Kepler and older | ❌ | ❌ | ❌ |
-| Driver 570–615, open module | ✅ on 615, 🧪 others | ✅ on 570 and 615 | ✅ from 580 |
+| Driver 570–621, open module | ✅ on 615 and 620, 🧪 others | ✅ on 570 and 615 (🧪 620) | ✅ from 580 |
 | Driver 550–610, closed module | ✅ on 580, 🧪 others | ✅ on 550, 570, 580, 595 | ❌ |
 | Driver 535 | ⚪ | ❌ | ⚪ |
 | Driver 470 and older | ❌ | ❌ | ❌ |
@@ -46,7 +46,7 @@ Waydroid kernel support (binder). A brand-new driver release may be refused unti
 
 ## Install
 
-Current release: [v0.2.0](https://github.com/Shiro836/waydroid-nvidia/releases/tag/v0.2.0).
+Current release: [v0.3.0](https://github.com/Shiro836/waydroid-nvidia/releases/tag/v0.3.0).
 On Arch, install or update [`waydroid-nvidia-bin`](https://aur.archlinux.org/packages/waydroid-nvidia-bin) from the AUR (it replaces `waydroid`).
 On other systemd distributions use the installer:
 
@@ -86,7 +86,6 @@ default mode.
 
 ## Known issues
 
-- On some setups the mouse cursor is invisible inside Android ([#36](https://github.com/Shiro836/waydroid-nvidia/issues/36)).
 - Above about 333 Hz the display can stall. Cap the rate with `sudo waydroid-nvidia-setup --refresh <hz>`.
 - Only Android 13 for now (Android 17 planned).
 
