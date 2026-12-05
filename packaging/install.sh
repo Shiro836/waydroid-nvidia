@@ -90,6 +90,10 @@ if [ "$UNINSTALL" = 1 ]; then
         [ -n "$f" ] || continue
         if [ -e "$f" ] || [ -L "$f" ]; then rm -f -- "$f"; n=$((n + 1)); fi
     done < "$LIST"
+    # remove bytecode caches Python created next to the installed scripts
+    for d in /usr/lib/waydroid "$PREFIX"; do
+        [ -d "$d" ] && find "$d" -type d -name __pycache__ -exec rm -rf -- {} +
+    done
     # empty directories the install created
     sort -r "$LIST" | while IFS= read -r f; do d=$(dirname -- "$f"); rmdir --ignore-fail-on-non-empty -p -- "$d" 2>/dev/null || true; done
     rm -f "$LIST"

@@ -116,6 +116,11 @@ class HookRenderTest(unittest.TestCase):
         self.assertNotIn('/var/lib/waydroid/x', text)
         self.assertIn('build/waydroid/waydroid.py container start\n', text)
 
+    def test_override_preserves_base_execstartpre(self):
+        # an empty ExecStartPre= clears the base unit's binderfs symlink setup
+        text = sn.render_override(None)
+        self.assertNotIn('\nExecStartPre=\n', text)
+
     def test_override_waits_for_the_nvidia_render_node(self):
         # boot race 2026-10-17: the container started before the NVIDIA modules were up
         text = sn.render_override(None)
