@@ -17083,10 +17083,14 @@
   {
    "path": "build/rm-abi-stability/subcontext/615.78.08/provenance.json",
    "sha256": "b2b4d0d6a11dc9149fb6278d5e77f476e21e47e6b9496f153bc53908e269fb42"
+  },
+  {
+   "path": "nvidia-prolapse/driver-source/native/tools/profiles/620.73.04/probe.tsv",
+   "sha256": "f247350562014519e1d171f51a28f3c404491283bee6a6f3ab649effb9511c12"
   }
  ],
- "exact_tags": 335,
- "profiles": 21,
- "layouts": 91,
+ "exact_tags": 336,
+ "profiles": 22,
+ "layouts": 93,
  "authority": "Independent C public-header probes, m32/m64. No closed-core semantics inferred. No pre515 missing struct inferred."
 }
