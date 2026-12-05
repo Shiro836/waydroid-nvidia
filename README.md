@@ -33,7 +33,7 @@ Please report problems as issues ([what to include](docs/troubleshooting.md#repo
 | GTX 10 (Pascal) | ✅ (⚠️ `--native-gl on` crashes on some textures) | ⚪ | ❌ |
 | GTX 900 / 750 (Maxwell) | ⚠️ some GL tests fail | ⚪ | ❌ |
 | Kepler and older | ❌ | ❌ | ❌ |
-| Driver 570–621, open module | ✅ on 615 and 620, 🧪 others | ✅ on 570 and 615 (🧪 620) | ✅ from 580 |
+| Driver 570–621, open module | ✅ on 615 and 620, 🧪 others | ✅ on 570, 615 and 620 | ✅ from 580 |
 | Driver 550–610, closed module | ✅ on 580, 🧪 others | ✅ on 550, 570, 580, 595 | ❌ |
 | Driver 535 | ⚪ | ❌ | ⚪ |
 | Driver 470 and older | ❌ | ❌ | ❌ |
