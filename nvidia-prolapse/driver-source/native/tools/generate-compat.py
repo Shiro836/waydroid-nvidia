@@ -72,6 +72,14 @@ for directory in additional:
  versions[tag]=tuple({**old,**new} for old,new in zip(original,extra))
  provenance=directory/'provenance.json'
  files.append({'path':str(provenance.relative_to(ROOT)),'sha256':hashlib.sha256(provenance.read_bytes()).hexdigest()})
+# New exact releases can ship their independently matched m32/m64 table
+# with the source distribution. Older tag inputs are held in the build archive.
+for measured in sorted((NATIVE / 'tools/profiles').glob('*/probe.tsv')):
+ tag = measured.parent.name
+ table = parse(measured)
+ if tag in versions and versions[tag] != table:
+  raise ValueError(f'{tag}: measured profile disagrees with the public archive')
+ versions[tag] = table
 ref_shapes,ref_constants=versions['615.71.09']
 # Keep all measured structures/constants, including DRM for callers' strict checks.
 all_shapes=[];shape_ids={};profiles=[];profile_ids={};tags=[]

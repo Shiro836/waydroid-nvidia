@@ -568,7 +568,7 @@ mod tests {
         }
         assert_eq!(
             (present, size_only, with_range, with_wc),
-            (90, 2, 88, 57),
+            (91, 2, 89, 58),
             "update only after rerunning the exact-tag static BAR1 C oracle"
         );
     }
@@ -917,7 +917,7 @@ mod tests {
             assert_eq!(wire.bytes, [0x22, 0, 0, 0, 10, 0, 0, 0], "{version}");
             checked += 1;
         }
-        assert_eq!(checked, 225);
+        assert_eq!(checked, 226);
     }
     #[test]
     fn cpu_unmap_cookie_preserves_full_width_and_public_status_offset() {
@@ -956,7 +956,7 @@ mod tests {
             checked += 1;
         }
         assert_eq!(
-            checked, 225,
+            checked, 226,
             "update only after running the exact-tag C oracle"
         );
     }
@@ -1098,19 +1098,19 @@ mod tests {
             external += usize::from(crate::external::validate_compat(c).is_ok());
             fences += usize::from(crate::fences::validate_compat(c).is_ok());
         }
-        assert_eq!(clients, 225);
-        assert_eq!(external, 225);
-        assert_eq!(fences, 137);
+        assert_eq!(clients, 226);
+        assert_eq!(external, 226);
+        assert_eq!(fences, 138);
     }
     #[test]
     fn exact_membership_and_unknown_version_are_distinct() {
-        assert_eq!(data::VERSIONS.len(), 335);
+        assert_eq!(data::VERSIONS.len(), 336);
         assert_eq!(
             data::VERSIONS
                 .iter()
                 .filter(|(v, _)| Compat::for_version(v).unwrap().require_client_abi().is_ok())
                 .count(),
-            225
+            226
         );
         assert!(Compat::for_version("580.94.13").is_ok());
         assert!(Compat::for_version("580.94.14").is_err());
@@ -1151,6 +1151,31 @@ mod tests {
                 assert_eq!(l.size, size, "{name}");
             }
         }
+    }
+    #[test]
+    fn r620_channel_requests_zero_new_reserved_handles() {
+        let compat = Compat::for_version("620.73.04").unwrap();
+        let group = abi::ChannelGroup {
+            flags: 0x12345678,
+            ..Default::default()
+        };
+        let wire = compat
+            .pack("NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS", &group)
+            .unwrap();
+        assert_eq!(wire.bytes.len(), 32);
+        assert_eq!(&wire.bytes[24..28], &[0; 4]);
+        assert_eq!(&wire.bytes[28..32], &group.flags.to_ne_bytes());
+
+        let context = abi::ContextShare {
+            subcontext: 7,
+            ..Default::default()
+        };
+        let wire = compat
+            .pack("NV_CTXSHARE_ALLOCATION_PARAMETERS", &context)
+            .unwrap();
+        assert_eq!(wire.bytes.len(), 16);
+        assert_eq!(&wire.bytes[8..12], &context.subcontext.to_ne_bytes());
+        assert_eq!(&wire.bytes[12..16], &[0; 4]);
     }
     #[test]
     fn alloc_status_is_decoded_at_old_offset_not_params_size() {
