@@ -424,6 +424,58 @@ vtest_gpu_alloc_gpu(uint32_t width, uint32_t height, uint32_t drm_format,
                                 out_modifier, out_size, out_fd);
 }
 
+/* The byte layout minigbm gives the camera describes the visible planes. A
+ * Vulkan image imported with that same layout can require a larger allocation
+ * (for example, 589824 rather than 552960 bytes for 640x480 on NVIDIA).
+ * Keep the CPU plane offsets and pitches exactly as supplied by minigbm.
+ */
+static uint64_t
+nv12_import_size(uint32_t width, uint32_t height, uint32_t stride, uint64_t size)
+{
+   const VkSubresourceLayout planes[] = {
+      { .rowPitch = stride },
+      { .offset = (uint64_t)stride * height, .rowPitch = stride },
+   };
+   const VkExternalMemoryImageCreateInfo external = {
+      .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+      .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+   };
+   const VkImageDrmFormatModifierExplicitCreateInfoEXT layout = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT,
+      .pNext = &external,
+      .drmFormatModifier = 0, /* DRM_FORMAT_MOD_LINEAR */
+      .drmFormatModifierPlaneCount = 2,
+      .pPlaneLayouts = planes,
+   };
+   const VkImageCreateInfo info = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .pNext = &layout,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
+      .extent = { width, height, 1 },
+      .mipLevels = 1,
+      .arrayLayers = 1,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
+      .usage = VK_IMAGE_USAGE_SAMPLED_BIT,
+      .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+   };
+
+   pthread_mutex_lock(&alloc_vk_mutex);
+   if (!alloc_vk_init_locked()) {
+      VkImage image;
+      if (alloc_vk.CreateImage(alloc_vk.device, &info, NULL, &image) == VK_SUCCESS) {
+         VkMemoryRequirements req;
+         alloc_vk.GetImageMemoryRequirements(alloc_vk.device, image, &req);
+         if (req.size > size)
+            size = req.size;
+         alloc_vk.DestroyImage(alloc_vk.device, image, NULL);
+      }
+   }
+   pthread_mutex_unlock(&alloc_vk_mutex);
+   return size;
+}
+
 int
 vtest_gpu_alloc_cpu(uint32_t width, uint32_t height, uint32_t drm_format,
                     uint32_t *out_stride, uint64_t *out_size, int *out_fd)
@@ -442,9 +494,8 @@ vtest_gpu_alloc_cpu(uint32_t width, uint32_t height, uint32_t drm_format,
        * recomputes both planes' offsets/sizes from just this stride and
        * height -- it never sees anything else we send back. */
       stride = (uint32_t)ALLOC_ALIGN((uint64_t)width, 256);
-      size = ALLOC_ALIGN((uint64_t)stride * height +
-                             (uint64_t)stride * ((height + 1) / 2),
-                          4096);
+      size = (uint64_t)stride * height + (uint64_t)stride * ((height + 1ull) / 2);
+      size = ALLOC_ALIGN(nv12_import_size(width, height, stride, size), 4096);
    } else {
       const uint32_t bpp = drm_format_bpp(drm_format);
       stride = (uint32_t)ALLOC_ALIGN((uint64_t)width * bpp, 256);
