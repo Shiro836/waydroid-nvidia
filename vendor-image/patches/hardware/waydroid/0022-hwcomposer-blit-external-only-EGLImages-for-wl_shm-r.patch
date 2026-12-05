@@ -1,0 +1,257 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: SlamZDank <83764499+SlamZDank@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 17:26:34 +0300
+Subject: [PATCH] hwcomposer: blit external-only EGLImages for wl_shm read-back
+
+NVIDIA EGL imports LINEAR dma-bufs (such as the Android mouse cursor)
+as external-only, rejecting glEGLImageTargetTexture2DOES on GL_TEXTURE_2D
+with GL_INVALID_OPERATION and leaving the wl_shm copy transparent.
+
+When GL_TEXTURE_2D import fails, sample the image as
+GL_TEXTURE_EXTERNAL_OES into a cached RGBA8 FBO texture with R/B swapped
+for wl_shm ARGB8888, then read it back with glReadPixels(GL_RGBA).
+---
+ hwcomposer/egl-tools.cpp | 210 ++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 208 insertions(+), 2 deletions(-)
+
+diff --git a/hwcomposer/egl-tools.cpp b/hwcomposer/egl-tools.cpp
+index 5e341b1..ba08506 100644
+--- a/hwcomposer/egl-tools.cpp
++++ b/hwcomposer/egl-tools.cpp
+@@ -132,6 +132,200 @@ static void readback_failed(const struct buffer* buf, const char* step, const ch
+               buf->metadata.pixel_stride, step, error, failures);
+ }
+ 
++/* NVIDIA's EGL imports a LINEAR dma-buf external-only: glEGLImageTargetTexture2DOES on
++ * GL_TEXTURE_2D fails with GL_INVALID_OPERATION. Android's mouse pointer is a small CPU-written
++ * buffer, i.e. LINEAR, so the read-back left the wl_shm copy fully transparent — an invisible
++ * cursor, without a word. An external-only image samples as GL_TEXTURE_EXTERNAL_OES, which cannot
++ * be a framebuffer attachment, so one quad is drawn into an RGBA8 texture (the B/G swap wl_shm's
++ * ARGB8888 needs is done in the shader) and that texture is read back. */
++namespace {
++struct readback_blit {
++    GLuint program = 0;
++    GLuint texture = 0;
++    GLint texture_uniform = -1;
++    GLsizei width = 0;
++    GLsizei height = 0;
++    bool unavailable = false;
++};
++
++readback_blit blit_state;
++
++const char* const blit_vertex_shader =
++        "attribute vec2 a_position;\n"
++        "varying vec2 v_texcoord;\n"
++        "void main() {\n"
++        "    v_texcoord = a_position * 0.5 + 0.5;\n"
++        "    gl_Position = vec4(a_position, 0.0, 1.0);\n"
++        "}\n";
++
++const char* const blit_fragment_shader =
++        "#extension GL_OES_EGL_image_external : require\n"
++        "precision mediump float;\n"
++        "varying vec2 v_texcoord;\n"
++        "uniform samplerExternalOES u_texture;\n"
++        "void main() {\n"
++        "    vec4 c = texture2D(u_texture, v_texcoord);\n"
++        "    gl_FragColor = vec4(c.b, c.g, c.r, c.a);\n"
++        "}\n";
++
++/* The framebuffer every read-back attaches to. egl_init() binds one it creates; this keeps the
++ * attachment target explicit instead of relying on what happens to be current. */
++void bind_readback_framebuffer()
++{
++    static GLuint framebuffer = 0;
++    if (!framebuffer)
++        glGenFramebuffers(1, &framebuffer);
++    glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
++}
++
++GLuint compile_blit_shader(GLenum type, const char* source, const struct buffer* buf)
++{
++    GLuint shader = glCreateShader(type);
++    glShaderSource(shader, 1, &source, nullptr);
++    glCompileShader(shader);
++
++    GLint compiled = GL_FALSE;
++    glGetShaderiv(shader, GL_COMPILE_STATUS, &compiled);
++    if (!compiled) {
++        GLchar log[512] = {};
++        glGetShaderInfoLog(shader, sizeof(log) - 1, nullptr, log);
++        readback_failed(buf, "compiling the external-texture blit shader", log);
++        glDeleteShader(shader);
++        return 0;
++    }
++    return shader;
++}
++
++bool init_blit(const struct buffer* buf)
++{
++    if (blit_state.program)
++        return true;
++    if (blit_state.unavailable)
++        return false;
++
++    GLuint vertex = compile_blit_shader(GL_VERTEX_SHADER, blit_vertex_shader, buf);
++    GLuint fragment = vertex ? compile_blit_shader(GL_FRAGMENT_SHADER, blit_fragment_shader, buf) : 0;
++    if (!vertex || !fragment) {
++        if (vertex)
++            glDeleteShader(vertex);
++        if (fragment)
++            glDeleteShader(fragment);
++        blit_state.unavailable = true;
++        return false;
++    }
++
++    GLuint program = glCreateProgram();
++    glAttachShader(program, vertex);
++    glAttachShader(program, fragment);
++    glBindAttribLocation(program, 0, "a_position");
++    glLinkProgram(program);
++    glDeleteShader(vertex);
++    glDeleteShader(fragment);
++
++    GLint linked = GL_FALSE;
++    glGetProgramiv(program, GL_LINK_STATUS, &linked);
++    if (!linked) {
++        GLchar log[512] = {};
++        glGetProgramInfoLog(program, sizeof(log) - 1, nullptr, log);
++        readback_failed(buf, "linking the external-texture blit program", log);
++        glDeleteProgram(program);
++        blit_state.unavailable = true;
++        return false;
++    }
++
++    glUseProgram(program);
++    blit_state.texture_uniform = glGetUniformLocation(program, "u_texture");
++    glUseProgram(0);
++    glGenTextures(1, &blit_state.texture);
++    blit_state.program = program;
++    return true;
++}
++
++bool resize_blit_target(GLsizei width, GLsizei height, const struct buffer* buf)
++{
++    if (blit_state.unavailable)
++        return false;
++    if (blit_state.width == width && blit_state.height == height)
++        return true;
++
++    glBindTexture(GL_TEXTURE_2D, blit_state.texture);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
++    GLenum err = glGetError();
++    if (err != GL_NO_ERROR) {
++        readback_failed(buf, "glTexImage2D (the external-texture blit target)", glStrError(err));
++        blit_state.unavailable = true;
++        return false;
++    }
++    blit_state.width = width;
++    blit_state.height = height;
++    return true;
++}
++
++bool render_external_image(EGLImageKHR image, struct buffer* buf)
++{
++    if (!init_blit(buf) || !resize_blit_target(buf->metadata.width, buf->metadata.height, buf))
++        return false;
++
++    GLuint texture;
++    glGenTextures(1, &texture);
++    glBindTexture(GL_TEXTURE_EXTERNAL_OES, texture);
++    glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
++    glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++    glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++    glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++    glEGLImageTargetTexture2DOES(GL_TEXTURE_EXTERNAL_OES, image);
++    GLenum err = glGetError();
++    if (err != GL_NO_ERROR) {
++        readback_failed(buf, "glEGLImageTargetTexture2DOES(GL_TEXTURE_EXTERNAL_OES)", glStrError(err));
++        glDeleteTextures(1, &texture);
++        return false;
++    }
++
++    bind_readback_framebuffer();
++    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, blit_state.texture, 0);
++    const GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
++    if (status != GL_FRAMEBUFFER_COMPLETE) {
++        readback_failed(buf, "glCheckFramebufferStatus (the external-texture blit target)",
++                        glFramebufferStatusStr(status));
++        glDeleteTextures(1, &texture);
++        return false;
++    }
++
++    static const GLfloat quad[] = { -1.0f, -1.0f, 1.0f, -1.0f, -1.0f, 1.0f, 1.0f, 1.0f };
++    glViewport(0, 0, buf->metadata.width, buf->metadata.height);
++    glUseProgram(blit_state.program);
++    glActiveTexture(GL_TEXTURE0);
++    glBindTexture(GL_TEXTURE_EXTERNAL_OES, texture);
++    glUniform1i(blit_state.texture_uniform, 0);
++    glEnableVertexAttribArray(0);
++    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, quad);
++    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
++    glDisableVertexAttribArray(0);
++    glUseProgram(0);
++
++    bool ok = false;
++    err = glGetError();
++    if (err != GL_NO_ERROR) {
++        readback_failed(buf, "drawing the external-texture blit", glStrError(err));
++    } else {
++        glReadPixels(0, 0, buf->metadata.width, buf->metadata.height, GL_RGBA, GL_UNSIGNED_BYTE, buf->shm_data);
++        err = glGetError();
++        if (err != GL_NO_ERROR)
++            readback_failed(buf, "glReadPixels(GL_RGBA)", glStrError(err));
++        else
++            ok = true;
++    }
++
++    glBindTexture(GL_TEXTURE_EXTERNAL_OES, 0);
++    glDeleteTextures(1, &texture);
++    return ok;
++}
++}  // namespace
++
+ bool egl_render_to_pixels(struct display* display, struct buffer* buf) {
+     if (eglGetCurrentContext() == EGL_NO_CONTEXT) {
+         readback_failed(buf, "the read-back EGL context", "none is current (egl_init failed; see its log)");
+@@ -166,8 +360,20 @@ bool egl_render_to_pixels(struct display* display, struct buffer* buf) {
+     glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, image);
+     GLenum err = glGetError();
+     if (err != GL_NO_ERROR) {
+-        readback_failed(buf, "glEGLImageTargetTexture2DOES", glStrError(err));
++        /* A LINEAR dma-buf is external-only under NVIDIA's EGL; the Android pointer is one. */
++        static bool logged_external = false;
++        if (!logged_external) {
++            logged_external = true;
++            ALOGI("wl_shm read-back: %ux%u buffer (format %d, stride %d) is external-only "
++                  "(glEGLImageTargetTexture2DOES on GL_TEXTURE_2D: %s); sampling it as "
++                  "GL_TEXTURE_EXTERNAL_OES",
++                  buf->metadata.width, buf->metadata.height, buf->metadata.format,
++                  buf->metadata.pixel_stride, glStrError(err));
++        }
++        glDeleteTextures(1, &texture);
++        ok = render_external_image(image, buf);
+     } else {
++        bind_readback_framebuffer();
+         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+         const GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+         if (status != GL_FRAMEBUFFER_COMPLETE) {
+@@ -180,9 +386,9 @@ bool egl_render_to_pixels(struct display* display, struct buffer* buf) {
+             else
+                 ok = true;
+         }
++        glDeleteTextures(1, &texture);
+     }
+ 
+-    glDeleteTextures(1, &texture);
+     eglDestroyImageKHR(display->egl_dpy, image);
+     return ok;
+ }
+-- 
+2.56.1
+

@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: SlamZDank <83764499+SlamZDank@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 17:26:33 +0300
+Subject: [PATCH] hwcomposer: always record display refresh_hz from
+ vsync_period_ns
+
+display->refresh_hz was assigned only inside the persist.waydroid.refresh_rate
+override block, leaving it unset (falling back to 60.00 Hz) on displays
+without an explicit override and breaking display-mode resize requests
+on higher-refresh monitors.
+---
+ hwcomposer/hwcomposer.cpp | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/hwcomposer/hwcomposer.cpp b/hwcomposer/hwcomposer.cpp
+index 73e955d..1d6214e 100644
+--- a/hwcomposer/hwcomposer.cpp
++++ b/hwcomposer/hwcomposer.cpp
+@@ -1060,9 +1060,9 @@ static int hwc_open(const struct hw_module_t* module, const char* name,
+         if (forced_hz > 0 && forced_hz <= 1000) {
+             pdev->vsync_period_ns = 1000 * 1000 * 1000 / forced_hz;
+             ALOGI("refresh override: %d Hz (persist.waydroid.refresh_rate)", forced_hz);
+-    pdev->display->refresh_hz = 1e9 / (double)pdev->vsync_period_ns;
+         }
+     }
++    pdev->display->refresh_hz = 1e9 / (double)pdev->vsync_period_ns;
+ 
+     struct timespec rt;
+     if (clock_gettime(CLOCK_MONOTONIC, &rt) == -1) {
+-- 
+2.56.1
+
