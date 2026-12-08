@@ -73,7 +73,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: AppImage
-          path: "AppImage/dist/*.AppImage"
+          path: "packaging/AppImage/dist/*.AppImage"
           archive: false
 
       - name: Create GitHub Release
@@ -82,7 +82,7 @@ jobs:
         with:
           tag_name: ${{ github.event.inputs.release_tag || github.ref_name }}
           name: ${{ github.event.inputs.release_tag || github.ref_name }}
-          files: "AppImage/dist/*.AppImage"
+          files: "packaging/AppImage/dist/*.AppImage"
           generate_release_notes: true
           draft: false
           prerelease: ${{ github.event.inputs.prerelease == 'true' }}
