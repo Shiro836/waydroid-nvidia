@@ -62,7 +62,7 @@ jobs:
           ls -lh
           cd packaging/aur/waydroid-nvidia-bin
           pacman --noconfirm -U ./*.pkg.tar.zst
-          cd ../AppImage
+          cd ../../AppImage
           chmod +x ./*.sh
           ./AppImage.sh
 
