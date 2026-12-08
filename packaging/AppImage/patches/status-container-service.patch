@@ -3,11 +3,11 @@ it cannot tell whether the container service is running or not. Add a
 'Container service' line that is RUNNING when the service owns its name on the
 system bus and STOPPED otherwise. The owner is checked first because calling
 GetSession() on a name without an owner triggers dbus activation. Applied from
-the root directory with: patch -p1 -d / < ./patches/status-container-service.patch
+the waydroid source tree with: patch -p1 < ./patches/status-container-service.patch
 
-diff -ruN a/usr/lib/waydroid/tools/actions/status.py b/usr/lib/waydroid/tools/actions/status.py
---- a/usr/lib/waydroid/tools/actions/status.py	2026-12-08 14:06:52.279225096 -0400
-+++ b/usr/lib/waydroid/tools/actions/status.py	2026-12-08 14:08:14.072277059 -0400
+diff -ruN a/tools/actions/status.py b/tools/actions/status.py
+--- a/tools/actions/status.py
++++ b/tools/actions/status.py
 @@ -12,7 +12,13 @@
          print("Vendor type:\t" + cfg["waydroid"]["vendor_type"])
  
