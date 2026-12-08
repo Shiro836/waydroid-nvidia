@@ -57,7 +57,7 @@ jobs:
           sudo -u builder sh <<'EOF'
           set -e
           cd packaging/aur/waydroid-nvidia-bin
-          makepkg PKGBUILD -fs --noconfirm
+          APPIMAGE=1 makepkg PKGBUILD -fs --noconfirm
           EOF
           ls -lh
           cd packaging/aur/waydroid-nvidia-bin

@@ -87,7 +87,6 @@ nvidia-prolapse/probe/hwuiapp/out/
 # AppImage
 packaging/AppImage/AppDir/
 packaging/AppImage/dist/
-packaging/AppImage/waydroid*
 
 *.AppImage
 *.tar.zst

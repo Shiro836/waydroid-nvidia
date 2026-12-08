@@ -1,0 +1,30 @@
+'waydroid status' only prints the container state while a session exists, so
+it cannot tell whether the container service is running or not. Add a
+'Container service' line that is RUNNING when the service owns its name on the
+system bus and STOPPED otherwise. The owner is checked first because calling
+GetSession() on a name without an owner triggers dbus activation. Applied from
+the root directory with: patch -p1 -d / < ./patches/status-container-service.patch
+
+diff -ruN a/usr/lib/waydroid/tools/actions/status.py b/usr/lib/waydroid/tools/actions/status.py
+--- a/usr/lib/waydroid/tools/actions/status.py	2026-12-08 14:06:52.279225096 -0400
++++ b/usr/lib/waydroid/tools/actions/status.py	2026-12-08 14:08:14.072277059 -0400
+@@ -12,7 +12,13 @@
+         print("Vendor type:\t" + cfg["waydroid"]["vendor_type"])
+ 
+     try:
++        # do not call GetSession() without an owner, that triggers dbus activation
++        if not dbus.SystemBus().name_has_owner("id.waydro.Container"):
++            print("Container service:\tSTOPPED")
++            print_stopped()
++            return
+         session = tools.helpers.ipc.DBusContainerService().GetSession()
++        print("Container service:\tRUNNING")
+         if session:
+             print("Session:\tRUNNING")
+             print("Container:\t" + session["state"])
+@@ -23,4 +29,5 @@
+         else:
+             print_stopped()
+     except dbus.DBusException:
++        print("Container service:\tSTOPPED")
+         print_stopped()

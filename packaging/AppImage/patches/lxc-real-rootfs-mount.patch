@@ -1,0 +1,19 @@
+liblxc mounts the container rootfs on /usr/lib/lxc/rootfs by default. That
+directory does not exist on every distro (Fedora), and when quick-sharun
+patches the path it becomes a symlink in /tmp, which lxc refuses to use.
+Create a real directory and pass it to lxc-start. Applied from the root
+directory with: patch -p1 -d / < ./patches/lxc-real-rootfs-mount.patch
+
+diff -ruN a/usr/lib/waydroid/tools/helpers/lxc.py b/usr/lib/waydroid/tools/helpers/lxc.py
+--- a/usr/lib/waydroid/tools/helpers/lxc.py	2026-12-08 13:57:24.005532411 -0400
++++ b/usr/lib/waydroid/tools/helpers/lxc.py	2026-12-08 13:57:32.245359026 -0400
+@@ -398,7 +398,9 @@
+         raise OSError("container failed to start")
+ 
+ def start(args):
++    os.makedirs("/var/lib/waydroid/lxc-mount", exist_ok=True)
+     command = ["lxc-start", "-P", tools.config.defaults["lxc"],
++               "-s", "lxc.rootfs.mount=/var/lib/waydroid/lxc-mount",
+                "-F", "-n", "waydroid", "--", "/init"]
+     tools.helpers.run.user(args, command, output="background")
+     wait_for_running(args)
