@@ -57,7 +57,9 @@ jobs:
           sudo -u builder sh <<'EOF'
           set -e
           cd packaging/aur/waydroid-nvidia-bin
-          APPIMAGE=1 makepkg PKGBUILD -fs --noconfirm
+          wget -O PKGBUILD-12to11 'https://aur.archlinux.org/cgit/aur.git/plain/PKGBUILD?h=12to11'
+          makepkg -p PKGBUILD-12to11 -fs --noconfirm
+          APPIMAGE=1 makepkg -fs --noconfirm
           EOF
           ls -lh
           cd packaging/aur/waydroid-nvidia-bin
