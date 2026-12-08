@@ -29,6 +29,8 @@ tests/vnprobe
 packaging/aur/waydroid-nvidia-bin/*.tar.gz
 packaging/aur/waydroid-nvidia-bin/*.tar.zst
 packaging/aur/waydroid-nvidia-bin/*.pkg.tar.zst
+packaging/aur/waydroid-nvidia-bin/*.json
+packaging/aur/waydroid-nvidia-bin/*.zip
 packaging/aur/waydroid-nvidia-bin/pkg/
 packaging/aur/waydroid-nvidia-bin/src/
 
@@ -78,3 +80,18 @@ nvidia-prolapse/probe/hwuiapp/out/
 !/build/lineage-20/
 !/build/mesa/
 !/build/virglrenderer/
+
+# Kate
+*.kate-swp
+
+# AppImage
+packaging/AppImage/AppDir/
+packaging/AppImage/dist/
+packaging/AppImage/waydroid*
+
+*.AppImage
+*.tar.zst
+appinfo
+
+quick-sharun*
+get-debloated-pkgs*

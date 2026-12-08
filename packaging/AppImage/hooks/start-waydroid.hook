@@ -1,0 +1,157 @@
+#!/bin/sh
+
+# elevate with pkexec, lxqt-sudo or run0 (run_gui_sudo), or with sudo/doas
+# when we are in a terminal
+_sudo_waydroid() {
+	if run_gui_sudo --check; then
+		run_gui_sudo "$@"
+	elif [ -t 0 ] && is_cmd sudo; then
+		sudo "$@"
+	elif [ -t 0 ] && is_cmd doas; then
+		doas "$@"
+	else
+		err_msg "We need pkexec, lxqt-sudo, run0, sudo or doas to start Waydroid!"
+		notify -de "We need 'pkexec', 'lxqt-sudo' or 'run0' to setup Waydroid. \
+Launch the AppImage from the terminal to use sudo or doas instead"
+		return 1
+	fi
+}
+
+_install_dbus_conf_waydroid() {
+	conf_src=$APPDIR/share/dbus-1/system.d/id.waydro.Container.conf
+	conf_dst=/etc/dbus-1/system.d/id.waydro.Container.conf
+
+	if cmp -s "$conf_src" "$conf_dst"; then
+		return 0
+	fi
+
+	if ! notify -dq "$(cat <<-EOF2
+	We need to install one dbus policy file for this application to work:
+
+	* $conf_dst
+
+	It allows the waydroid container service to own its name on the system bus.
+	Nothing is written to /usr, and polkit is not needed.
+
+	Be aware this may conflict with your package manager if you install waydroid with it!
+	In that case you will have to remove that file manually!
+	EOF2
+	)"; then
+		return 1
+	fi
+	_sudo_waydroid /bin/sh -c "
+	  mkdir -p /etc/dbus-1/system.d
+	  cp -v '$conf_src' '$conf_dst'
+	  '$APPDIR'/bin/python3 -c \"import dbus; dbus.SystemBus().call_blocking('org.freedesktop.DBus', '/', 'org.freedesktop.DBus', 'ReloadConfig', '', ())\" || :
+	"
+}
+
+_start_12to11() {
+	case "$XDG_SESSION_TYPE" in
+		wayland|WAYLAND|Wayland)
+			:
+			;;
+		*)
+			if ! pgrep 12to11 1>/dev/null; then
+				>&2 echo "Starting 12to11..."
+				12to11 &
+			fi
+			;;
+	esac
+}
+
+# 'waydroid status' only prints the 'Container:' line while a session exists, before
+# that it prints only 'Session: STOPPED', even if the container service is up.
+# The 'Container service:' line comes from patches/status-container-service.patch
+# https://github.com/pkgforge-dev/Anylinux-AppImages/issues/421#issuecomment-4152351819
+_is_container_service_running() {
+	case "$(waydroid status 2>/dev/null)" in
+		*"Container service:"[[:space:]]RUNNING*) return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
+_is_session_running() {
+	case "$(waydroid status 2>/dev/null)" in
+		*Session:[[:space:]]RUNNING*) return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
+_is_container_running() {
+	case "$(waydroid status 2>/dev/null)" in
+		*Container:[[:space:]]RUNNING*) return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
+# usage: _wait_for <seconds> <function>
+_wait_for() {
+	_wait_count=0
+	while ! "$2"; do
+		sleep 1
+		_wait_count=$(( _wait_count + 1 ))
+		if [ "$_wait_count" -ge "$1" ]; then
+			return 1
+		fi
+	done
+}
+
+_start_waydroid() {
+	if ! _is_container_service_running; then
+		_sudo_waydroid "$APPDIR"/bin/python3 "$APPDIR"/bin/waydroid container start &
+		if ! _wait_for 30 _is_container_service_running; then
+			notify -de "$(cat <<-EOF2
+			The waydroid container service did not start!
+
+			Check /var/lib/waydroid/waydroid.log
+			Waydroid also needs a kernel with binder support.
+			EOF2
+			)"
+			exit 1
+		fi
+	fi
+	if ! _is_session_running; then
+		waydroid session start &
+	fi
+	# the container only starts, and is only reported, once the session exists
+	if ! _wait_for 60 _is_container_running; then
+		notify -de "$(cat <<-EOF2
+		The waydroid container did not reach the RUNNING state!
+
+		Check /var/lib/waydroid/waydroid.log
+		EOF2
+		)"
+		exit 1
+	fi
+}
+
+if [ "$CI" = true ]; then
+	# no elevated rights, display or binder in CI, only check that waydroid and
+	# its python dependencies load
+	set -- --help
+elif [ "$(id -u)" = 0 ]; then
+	err_msg "Do not run this AppImage as root (sudo/doas/run0)!"
+	err_msg "Run it as your normal user, it asks for elevated rights only when needed."
+	exit 1
+else
+	if ! _install_dbus_conf_waydroid; then
+		err_msg "dbus policy for waydroid not installed, container will not start"
+	fi
+	_start_12to11
+
+	if [ -z "$1" ]; then
+		if [ ! -d /var/lib/waydroid/images ]; then
+			if ! notify -dq "$(cat <<-EOF2
+			We need to download and install waydroid images, this will take a while
+			You might want run the application from the terminal to monitor progress
+			EOF2
+			)"; then
+				exit 1
+			fi
+			_sudo_waydroid "$APPDIR"/bin/python3 "$APPDIR"/bin/waydroid init
+		fi
+		_start_waydroid
+		set -- show-full-ui
+	fi
+fi
