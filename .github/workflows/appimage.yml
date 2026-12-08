@@ -39,7 +39,6 @@ jobs:
           sudo \
           wget \
           patchelf \
-          libxcursor \
           zenity \
           xorg-server-xvfb
 
