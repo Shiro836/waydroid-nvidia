@@ -39,6 +39,8 @@ jobs:
           sudo \
           wget \
           patchelf \
+          libxcursor \
+          pixman \
           xorg-server-xvfb
 
       - name: Create build user
