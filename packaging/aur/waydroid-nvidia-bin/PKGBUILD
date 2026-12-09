@@ -95,6 +95,13 @@ prepare() {
   cd "waydroid-$_waydroid_sha"
   patch -p1 < "$srcdir/waydroid-nvidia-${_tag#v}/patches/waydroid/0001-nvidia-integration.patch"
   patch -p1 < "$srcdir/waydroid-nvidia-${_tag#v}/waydroid/0001-lxc-nvidia-native-mounts.patch"
+
+  if [[ "${APPIMAGE:-0}" == 1 ]]; then
+    for p in "$startdir"/../../AppImage/patches/*.patch; do
+      patch -p1 < "$p"
+    done
+  fi
+
   cmp "$srcdir/waydroid-nvidia-${_tag#v}/waydroid/nvidia_native.py" tools/helpers/nvidia_native.py
   cd "$srcdir"
   mkdir -p host guest

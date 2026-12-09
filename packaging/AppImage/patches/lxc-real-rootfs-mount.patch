@@ -1,0 +1,19 @@
+liblxc mounts the container rootfs on /usr/lib/lxc/rootfs by default. That
+directory does not exist on every distro (Fedora), and when quick-sharun
+patches the path it becomes a symlink in /tmp, which lxc refuses to use.
+Create a real directory and pass it to lxc-start. Applied from the waydroid
+source tree with: patch -p1 < ./patches/lxc-real-rootfs-mount.patch
+
+diff -ruN a/tools/helpers/lxc.py b/tools/helpers/lxc.py
+--- a/tools/helpers/lxc.py
++++ b/tools/helpers/lxc.py
+@@ -562,7 +562,9 @@
+         nvidia_native.check_base_prop(args.work + "/waydroid_base.prop", driver)
+         nvidia_native.check_start(driver, waydroid_cfg,
+                                   os.path.join(tools.config.defaults["lxc"], "waydroid", "config_nodes"))
++    os.makedirs("/var/lib/waydroid/lxc-mount", exist_ok=True)
+     command = ["lxc-start", "-P", tools.config.defaults["lxc"],
++               "-s", "lxc.rootfs.mount=/var/lib/waydroid/lxc-mount",
+                "-F", "-n", "waydroid", "--", "/init"]
+     tools.helpers.run.user(args, command, output="background")
+     wait_for_running(args)
