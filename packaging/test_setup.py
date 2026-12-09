@@ -166,3 +166,68 @@ def test_glibc_shim_is_a_mode(env):
     assert 'readelf is required' in out           # the next check after the mode argument was accepted
     code, out, _ = env('--mode', 'bogus', system_ota='None')
     assert code != 0 and '--mode is nvidia-prolapse, glibc-shim or venus' in out
+
+
+def test_frame_gen_upscale_scale_vrs_flags_validated(env):
+    code, out, _ = env('--frame-gen', 'auto', '--upscale', 'sgsr1', '--scale', '1.33', '--vrs', 'auto',
+                       system_ota='None')
+    assert code != 0 and 'readelf is required' in out
+    code, out, _ = env('--frame-gen', 'dlss', system_ota='None')
+    assert code != 0 and '--frame-gen is off, auto, smooth-motion or optical-flow' in out
+    code, out, _ = env('--upscale', 'fsr', system_ota='None')
+    assert code != 0 and '--upscale is off or sgsr1' in out
+    code, out, _ = env('--scale', '0.5', system_ota='None')
+    assert code != 0 and '--scale must be a number between 1.0 and 2.0' in out
+    code, out, _ = env('--scale', '2.5', system_ota='None')
+    assert code != 0 and '--scale must be a number between 1.0 and 2.0' in out
+    code, out, _ = env('--scale', 'abc', system_ota='None')
+    assert code != 0 and '--scale must be a number between 1.0 and 2.0' in out
+    code, out, _ = env('--vrs', '4x4', system_ota='None')
+    assert code != 0 and '--vrs is off, auto, 2x2, 2x1 or 1x2' in out
+
+
+def test_restore_and_status_reject_extra_flags(env):
+    code, out, _ = env('--restore-official-vendor', '--frame-gen', 'auto')
+    assert code != 0 and 'takes no other option' in out
+    code, out, _ = env('--status', '--vrs', 'auto')
+    assert code != 0 and '--status takes no other option' in out
+
+
+def test_status_and_help_report_fg_upscale_vrs(env):
+    code, out, _ = env('--help')
+    assert code == 0
+    for needle in ('--frame-gen', '--upscale', '--scale', '--vrs', '--status'):
+        assert needle in out
+    code, out, _ = env('--status', system_ota='None', stubs={'id': 'echo 1000'})
+    assert code == 0
+    for needle in ('Frame gen:', 'Upscale:', 'Driver VRS:'):
+        assert needle in out
+
+
+def test_status_uses_nvidia_native_helper(tmp_path):
+    """--status loads nvidia_native.py from LIB/native/waydroid and reports full status."""
+    text = SETUP.read_text()
+    cfg, lib = tmp_path / 'waydroid.cfg', tmp_path / 'lib'
+    for old, new in CONSTANTS.items():
+        text = text.replace(old, new.format(cfg=cfg, lib=lib))
+    script = tmp_path / 'setup'
+    script.write_text(text)
+    nn_dst = lib / 'native/waydroid/nvidia_native.py'
+    nn_dst.parent.mkdir(parents=True)
+    shutil.copy2(REPO / 'waydroid/nvidia_native.py', nn_dst)
+    cfg.write_text(
+        '[waydroid]\n'
+        'nvidia_driver_mode = nvidia-prolapse\n'
+        'nvidia_prolapse_install = vendor-image\n'
+        'nvidia_native_gl = on\n'
+        'nvidia_frame_gen = off\n'
+        'nvidia_upscale = sgsr1\n'
+        'nvidia_render_scale = 1.333\n'
+        'nvidia_vrs = auto\n'
+    )
+    out = subprocess.run([shutil.which('bash'), str(script), '--status'],
+                         capture_output=True, text=True, env={'PATH': os.environ['PATH'], 'LC_ALL': 'C'})
+    assert out.returncode == 0, out.stderr
+    assert 'Driver mode:  nvidia-prolapse (vendor-image)' in out.stdout
+    assert 'Upscale:      sgsr1 (render scale 1.333x -> ~75% guest res)' in out.stdout
+    assert 'Driver VRS:   auto (persist.waydroid.nvk_force_vrs=auto)' in out.stdout

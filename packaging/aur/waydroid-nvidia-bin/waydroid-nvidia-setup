@@ -3,7 +3,24 @@
 # Waydroid is not initialized yet. Safe to re-run (it is also the remedy after an NVIDIA driver update).
 #
 #   waydroid-nvidia-setup [-s VANILLA|GAPPS] [--mode nvidia-prolapse|glibc-shim|venus] [--native-gl on|off] [--refresh <hz>|auto]
+#                         [--frame-gen off|auto|smooth-motion|optical-flow] [--upscale off|sgsr1] [--scale <1.0..2.0>]
+#                         [--vrs off|auto|2x2|2x1|1x2]
+#   waydroid-nvidia-setup --status
 #   waydroid-nvidia-setup --restore-official-vendor
+#
+# Frame generation, upscaling and VRS (all default off):
+#   --frame-gen off|auto|smooth-motion|optical-flow
+#       Host-side 2x frame generation via nvpresent-sidecar (auto-started on `waydroid session start`, stopped on
+#       `waydroid session stop`). `auto` picks smooth-motion on RTX 40/50 with libnvidia-present.so, else
+#       optical-flow on RTX 20-50 with libnvidia-opticalflow.so.1; fails loudly if unsupported.
+#   --upscale off|sgsr1
+#       Host-side SGSR 1 edge-directed spatial upscaling via nvpresent-sidecar (renders Android at host / scale).
+#   --scale <float>
+#       Upscale ratio in 1.0..2.0 (default 1.333 when --upscale sgsr1, 1.0 when off).
+#   --vrs off|auto|2x2|2x1|1x2
+#       Driver-injected Variable Rate Shading for NVK (persist.waydroid.nvk_force_vrs; nvidia-prolapse mode only).
+#   --status
+#       Print the active driver mode, GLES, frame generation, upscaling, VRS, and sidecar status.
 #
 # -s, --system-type VANILLA|GAPPS|FOSS: the Android system image `waydroid init` downloads when Waydroid is not
 # initialized yet (the same values as `waydroid init -s`; GAPPS = with Google apps). Without it, Waydroid's default
@@ -47,12 +64,21 @@ unset LANGUAGE
 
 die() { echo "waydroid-nvidia-setup: $*" >&2; exit 1; }
 say() { echo "== $*"; }
-[ "$(id -u)" = 0 ] || die "must run as root (sudo waydroid-nvidia-setup)"
 
-REFRESH="" MODE_ARG="" GL_ARG="" RESTORE=0 SYSTEM_TYPE=""
+CFG=/var/lib/waydroid/waydroid.cfg
+LIB=/usr/lib/waydroid-nvidia
+GUEST=$LIB/guest
+NATIVE=$LIB/native
+BUNDLE=$NATIVE/release
+NV_GUEST=/var/lib/waydroid/nv/guest
+VENDOR_TOOL="python3 $NATIVE/packaging/native/vendor_image.py"
+
+REFRESH="" MODE_ARG="" GL_ARG="" RESTORE=0 STATUS=0 SYSTEM_TYPE=""
+FG_ARG="" UPSCALE_ARG="" SCALE_ARG="" VRS_ARG=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --restore-official-vendor) RESTORE=1; shift ;;
+        --status) STATUS=1; shift ;;
         -s|--system-type|--system_type)
             SYSTEM_TYPE="${2:?$1 needs VANILLA, GAPPS or FOSS}"; SYSTEM_TYPE="${SYSTEM_TYPE^^}"
             [[ "$SYSTEM_TYPE" =~ ^(VANILLA|GAPPS|FOSS)$ ]] ||
@@ -65,20 +91,58 @@ while [ $# -gt 0 ]; do
                 [[ "$MODE_ARG" =~ ^(nvidia-prolapse|glibc-shim|venus)$ ]] || die "--mode is nvidia-prolapse, glibc-shim or venus" ;;
         --native-gl) GL_ARG="${2:?--native-gl needs on or off}"; shift 2
                      [[ "$GL_ARG" =~ ^(on|off)$ ]] || die "--native-gl is on or off" ;;
+        --frame-gen) FG_ARG="${2:?--frame-gen needs off, auto, smooth-motion or optical-flow}"; shift 2
+                     [[ "$FG_ARG" =~ ^(off|auto|smooth-motion|optical-flow)$ ]] ||
+                         die "--frame-gen is off, auto, smooth-motion or optical-flow" ;;
+        --upscale) UPSCALE_ARG="${2:?--upscale needs off or sgsr1}"; shift 2
+                   [[ "$UPSCALE_ARG" =~ ^(off|sgsr1)$ ]] || die "--upscale is off or sgsr1" ;;
+        --scale) SCALE_ARG="${2:?--scale needs a number between 1.0 and 2.0}"; shift 2
+                 python3 -I -c 'import sys
+try:
+    v = float(sys.argv[1])
+except ValueError:
+    sys.exit(1)
+sys.exit(0 if 1.0 <= v <= 2.0 else 1)' "$SCALE_ARG" ||
+                     die "--scale must be a number between 1.0 and 2.0 (got: $SCALE_ARG)" ;;
+        --vrs) VRS_ARG="${2:?--vrs needs off, auto, 2x2, 2x1 or 1x2}"; shift 2
+               [[ "$VRS_ARG" =~ ^(off|auto|2x2|2x1|1x2)$ ]] ||
+                   die "--vrs is off, auto, 2x2, 2x1 or 1x2" ;;
         -h|--help) awk 'NR > 1 && /^set -euo pipefail/ { exit } NR > 1' "$0"; exit 0 ;;
         *) die "unknown argument: $1 (see --help)" ;;
     esac
 done
 
-CFG=/var/lib/waydroid/waydroid.cfg
-LIB=/usr/lib/waydroid-nvidia
-GUEST=$LIB/guest
-NATIVE=$LIB/native
-BUNDLE=$NATIVE/release
-NV_GUEST=/var/lib/waydroid/nv/guest
-VENDOR_TOOL="python3 $NATIVE/packaging/native/vendor_image.py"
+if [ "$STATUS" = 1 ]; then
+    [ -z "$MODE_ARG$GL_ARG$REFRESH$SYSTEM_TYPE$FG_ARG$UPSCALE_ARG$SCALE_ARG$VRS_ARG" ] && [ "$RESTORE" = 0 ] ||
+        die "--status takes no other option"
+    [ -f "$CFG" ] || die "$CFG missing: Waydroid is not initialized"
+    NN_HELPER=""
+    for cand in "$NATIVE/waydroid/nvidia_native.py" /usr/lib/waydroid/tools/helpers/nvidia_native.py; do
+        [ -f "$cand" ] && grep -q "def format_status" "$cand" && { NN_HELPER=$cand; break; }
+    done
+    if [ -n "$NN_HELPER" ]; then
+        python3 "$NN_HELPER" --cfg "$CFG" --status || exit 1
+    else
+        python3 -I - "$CFG" <<'EOF'
+import configparser, sys
+cp = configparser.ConfigParser()
+cp.optionxform = str
+cp.read(sys.argv[1])
+w = cp["waydroid"] if cp.has_section("waydroid") else {}
+print("Driver mode:  {} ({})".format(w.get("nvidia_driver_mode", "stock"), w.get("nvidia_prolapse_install", "staged")))
+print("GLES:         nvidia_native_gl = {}".format(w.get("nvidia_native_gl", "off")))
+print("Frame gen:    {}".format(w.get("nvidia_frame_gen", "off")))
+print("Upscale:      {} (render scale {}x)".format(w.get("nvidia_upscale", "off"), w.get("nvidia_render_scale", "1.0")))
+print("Driver VRS:   {}".format(w.get("nvidia_vrs", "off")))
+EOF
+    fi
+    exit 0
+fi
+
+[ "$(id -u)" = 0 ] || die "must run as root (sudo waydroid-nvidia-setup)"
 [ -d "$GUEST" ] || die "$GUEST missing (broken package?)"
-[ "$RESTORE" = 0 ] || [ -z "$MODE_ARG$GL_ARG$REFRESH$SYSTEM_TYPE" ] || die "--restore-official-vendor takes no other option"
+[ "$RESTORE" = 0 ] || [ -z "$MODE_ARG$GL_ARG$REFRESH$SYSTEM_TYPE$FG_ARG$UPSCALE_ARG$SCALE_ARG$VRS_ARG" ] ||
+    die "--restore-official-vendor takes no other option"
 
 lxc_state() {   # call as state=$(lxc_state): a failure then stops the setup
     local out
@@ -242,8 +306,14 @@ Add nvidia_drm.modeset=1 to your kernel parameters or modprobe.d and reboot."
 say "nvidia-drm.modeset: Y"
 
 say "writing waydroid.cfg"
-MODE=$(REFRESH="$REFRESH" NVNODE="$NVNODE" MODE_ARG="$MODE_ARG" GL_ARG="$GL_ARG" python3 -I - "$CFG" <<'EOF'
-import configparser, os, sys
+NN_HELPER=""
+for cand in "$NATIVE/waydroid/nvidia_native.py" /usr/lib/waydroid/tools/helpers/nvidia_native.py; do
+    [ -f "$cand" ] && grep -q "def resolve_frame_gen" "$cand" && { NN_HELPER=$cand; break; }
+done
+MODE=$(REFRESH="$REFRESH" NVNODE="$NVNODE" MODE_ARG="$MODE_ARG" GL_ARG="$GL_ARG" \
+       FG_ARG="$FG_ARG" UPSCALE_ARG="$UPSCALE_ARG" SCALE_ARG="$SCALE_ARG" VRS_ARG="$VRS_ARG" \
+       NN_HELPER="$NN_HELPER" python3 - "$CFG" <<'EOF'
+import configparser, importlib.util, os, sys
 cfg_path = sys.argv[1]
 cp = configparser.ConfigParser()
 cp.optionxform = str  # waydroid props are case-sensitive
@@ -273,6 +343,10 @@ values = {
 # hwcomposer reports (nvidia_native.session_properties); a value from an earlier setup would be ignored.
 if props.pop("debug.sf.snap_to_same_vsync_within_ns", None) is not None:
     log("removing debug.sf.snap_to_same_vsync_within_ns (now set at every container start for your display)")
+# persist.waydroid.nvk_force_vrs and debug.nvk.force_vrs are derived from [waydroid] nvidia_vrs.
+for k in ("persist.waydroid.nvk_force_vrs", "debug.nvk.force_vrs"):
+    if props.pop(k, None) is not None:
+        log("removing {} from [properties] (now controlled by --vrs / nvidia_vrs)".format(k))
 refresh = os.environ.get("REFRESH", "")
 if refresh == "auto":
     if props.pop("persist.waydroid.refresh_rate", None) is not None:
@@ -303,9 +377,85 @@ elif mode not in ("nvidia-prolapse", "glibc-shim", "venus"):
 gl = os.environ.get("GL_ARG") or (w.get("nvidia_native_gl") if w.get("nvidia_native_gl") in ("on", "off") else "off")
 if mode == "venus" and gl == "on":
     sys.exit("waydroid-nvidia-setup: venus has no GL driver of its own (GLES is ANGLE on Venus): use --native-gl off")
+
+fg_arg = os.environ.get("FG_ARG", "")
+upscale_arg = os.environ.get("UPSCALE_ARG", "")
+scale_arg = os.environ.get("SCALE_ARG", "")
+vrs_arg = os.environ.get("VRS_ARG", "")
+
+fg = fg_arg or w.get("nvidia_frame_gen") or "off"
+if fg not in ("off", "auto", "smooth-motion", "optical-flow"):
+    sys.exit("waydroid-nvidia-setup: unknown nvidia_frame_gen = {!r} in {}; use --frame-gen "
+             "off|auto|smooth-motion|optical-flow".format(fg, cfg_path))
+
+upscale = upscale_arg or w.get("nvidia_upscale") or "off"
+if upscale not in ("off", "sgsr1"):
+    sys.exit("waydroid-nvidia-setup: unknown nvidia_upscale = {!r} in {}; use --upscale off|sgsr1".format(
+        upscale, cfg_path))
+
+if scale_arg:
+    scale_val = float(scale_arg)
+    if upscale == "off" and scale_val > 1.0:
+        sys.exit("waydroid-nvidia-setup: --scale {} requires --upscale sgsr1".format(scale_arg))
+    scale_str = "{:g}".format(scale_val)
+elif upscale_arg == "off":
+    scale_str = "1.0"
+elif upscale_arg == "sgsr1":
+    existing_scale = w.get("nvidia_render_scale", "")
+    try:
+        ev = float(existing_scale)
+    except ValueError:
+        ev = 1.0
+    scale_str = "{:g}".format(ev) if 1.0 < ev <= 2.0 else "1.333"
+else:
+    existing_scale = w.get("nvidia_render_scale", "")
+    if existing_scale:
+        try:
+            ev = float(existing_scale)
+        except ValueError:
+            sys.exit("waydroid-nvidia-setup: invalid nvidia_render_scale = {!r} in {}".format(
+                existing_scale, cfg_path))
+        if upscale == "off" and ev > 1.0:
+            sys.exit("waydroid-nvidia-setup: nvidia_render_scale = {} in {} requires nvidia_upscale = sgsr1".format(
+                existing_scale, cfg_path))
+        scale_str = "{:g}".format(ev)
+    else:
+        scale_str = "1.333" if upscale == "sgsr1" else "1.0"
+
+vrs = vrs_arg or w.get("nvidia_vrs") or "off"
+if vrs not in ("off", "auto", "2x2", "2x1", "1x2"):
+    sys.exit("waydroid-nvidia-setup: unknown nvidia_vrs = {!r} in {}; use --vrs off|auto|2x2|2x1|1x2".format(
+        vrs, cfg_path))
+if vrs != "off" and mode != "nvidia-prolapse":
+    sys.exit("waydroid-nvidia-setup: {} does not use NVK (nvidia_vrs = {}): use --vrs off".format(mode, vrs))
+
+# Validate host GPU + libraries for frame generation before mutating waydroid.cfg.
+fg_resolved = fg
+nn_path = os.environ.get("NN_HELPER", "")
+if fg != "off" and nn_path and os.path.isfile(nn_path):
+    spec = importlib.util.spec_from_file_location("nvidia_native", nn_path)
+    nn = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(nn)
+    try:
+        fg_resolved = nn.resolve_frame_gen(fg)
+    except OSError as e:
+        sys.exit("waydroid-nvidia-setup: {}".format(e))
+
+if fg_arg or "nvidia_frame_gen" in w or fg != "off":
+    w["nvidia_frame_gen"] = fg
+if upscale_arg or "nvidia_upscale" in w or upscale != "off":
+    w["nvidia_upscale"] = upscale
+if scale_arg or upscale_arg or "nvidia_render_scale" in w or upscale != "off":
+    w["nvidia_render_scale"] = scale_str
+if vrs_arg or "nvidia_vrs" in w or vrs != "off":
+    w["nvidia_vrs"] = vrs
+
 if mode in ("venus", "glibc-shim"):
     w["nvidia_guest_layout"] = "2"          # the guest stack in /var/lib/waydroid/nv/guest (ANGLE, hwcomposer, SF)
+fg_note = "{} -> {}".format(fg, fg_resolved) if fg == "auto" and fg_resolved != fg else fg
 log("nvidia_driver_mode = {}, nvidia_native_gl = {} (activated below)".format(mode, gl))
+log("nvidia_frame_gen = {}, nvidia_upscale = {} (scale {}), nvidia_vrs = {}".format(
+    fg_note, upscale, scale_str, vrs))
 with open(cfg_path, "w") as f:
     cp.write(f)
 print(mode, int(dict(props) != props_before))
@@ -418,11 +568,19 @@ The reason is printed above (a failing gate case names its log in /var/lib/waydr
 fi
 start
 GLES=$(python3 -I -c 'import configparser,sys; c=configparser.ConfigParser(); c.read(sys.argv[1]); print("nvrm" if c.get("waydroid","nvidia_native_gl",fallback="off")=="on" else "ANGLE on our Vulkan")' "$CFG")
+ENH=$(python3 -I -c 'import configparser,sys
+c=configparser.ConfigParser(); c.read(sys.argv[1])
+fg=c.get("waydroid","nvidia_frame_gen",fallback="off")
+up=c.get("waydroid","nvidia_upscale",fallback="off")
+sc=c.get("waydroid","nvidia_render_scale",fallback="1.0")
+vrs=c.get("waydroid","nvidia_vrs",fallback="off")
+print(f"frame-gen={fg}, upscale={up}@{sc}x, vrs={vrs}")' "$CFG")
 cat <<EOF
 
-Done (nvidia-prolapse vendor image, GLES: $GLES). As your desktop user:
+Done (nvidia-prolapse vendor image, GLES: $GLES; $ENH). As your desktop user:
   waydroid session start          (or launch Waydroid from the app menu)
-Check: sudo waydroid shell dumpsys SurfaceFlinger | grep GLES
+Check: waydroid-nvidia-setup --status
+       sudo waydroid shell dumpsys SurfaceFlinger | grep GLES
 After an NVIDIA driver update and reboot, run this setup again: the image is gated on the kernel module it
 ran on, and the container refuses to start with another one. Waydroid system OTAs stay official; the vendor
 image only changes with this package (waydroid.cfg vendor_ota points at this release).

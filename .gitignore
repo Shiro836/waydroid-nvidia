@@ -77,4 +77,5 @@ nvidia-prolapse/probe/hwuiapp/out/
 !/build/gralloc/
 !/build/lineage-20/
 !/build/mesa/
+!/build/nvpresent-sidecar/
 !/build/virglrenderer/

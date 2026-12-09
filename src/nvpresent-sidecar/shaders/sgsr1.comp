@@ -1,0 +1,116 @@
+#version 450
+// Clean single-pass edge-directed spatial super-resolution (SGSR 1 algorithm).
+// Combines a 12-tap directional edge-adaptive luma kernel with bilinear chroma
+// reconstruction and local contrast-adaptive edge sharpening in one compute pass.
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(set = 0, binding = 0) uniform sampler2D src_tex;
+layout(set = 0, binding = 1, rgba8) writeonly uniform image2D dst_img;
+
+layout(push_constant) uniform Push {
+    uint src_w;
+    uint src_h;
+    uint dst_w;
+    uint dst_h;
+    float edge_threshold;
+    float edge_sharpness;
+    uint mode; // 0 = SGSR 1 upscale, 1 = bilinear passthrough
+    uint pad;
+} pc;
+
+float luma(vec3 c) {
+    return dot(c, vec3(0.299, 0.587, 0.114));
+}
+
+// Fast 1D edge-directed weight approximation (Lanczos2-like lobe with controlled ringing).
+float directional_weight(vec2 d, vec2 dir, float len2, float edge_strength) {
+    float along = dot(d, dir);
+    float across = d.x * (-dir.y) + d.y * dir.x;
+    float stretch = mix(1.0, 0.55, edge_strength);
+    float tighten = mix(1.0, 1.45, edge_strength);
+    float x2 = (along * stretch) * (along * stretch) + (across * tighten) * (across * tighten);
+    float clamped = min(x2, 4.0);
+    // Negative-lobe cubic approximation: crisp edges without transcendentals
+    float a = 1.0 - 0.25 * clamped;
+    float w = (1.0 - 0.5 * clamped) * a * a;
+    return w;
+}
+
+void main() {
+    uvec2 dst_p = gl_GlobalInvocationID.xy;
+    if (dst_p.x >= pc.dst_w || dst_p.y >= pc.dst_h) return;
+
+    vec2 inv_src = 1.0 / vec2(float(pc.src_w), float(pc.src_h));
+    vec2 uv = (vec2(dst_p) + 0.5) / vec2(float(pc.dst_w), float(pc.dst_h));
+
+    vec4 base_rgb = textureLod(src_tex, uv, 0.0);
+    if (pc.mode == 1u) {
+        imageStore(dst_img, ivec2(dst_p), vec4(base_rgb.rgb, 1.0));
+        return;
+    }
+
+    // Center texel coordinates in source pixel space
+    vec2 src_pos = uv * vec2(float(pc.src_w), float(pc.src_h)) - 0.5;
+    vec2 f = fract(src_pos);
+    vec2 base_uv = (floor(src_pos) + 0.5) * inv_src;
+
+    // 12-tap cross-plus-corners neighborhood (matches SGSR1 / EASU footprint):
+    //       b  c
+    //    e  f  g  h
+    //    i  j  k  l
+    //       n  o
+    vec3 cf = textureLod(src_tex, base_uv + vec2( 0.0,  0.0) * inv_src, 0.0).rgb;
+    vec3 cg = textureLod(src_tex, base_uv + vec2( 1.0,  0.0) * inv_src, 0.0).rgb;
+    vec3 cj = textureLod(src_tex, base_uv + vec2( 0.0,  1.0) * inv_src, 0.0).rgb;
+    vec3 ck = textureLod(src_tex, base_uv + vec2( 1.0,  1.0) * inv_src, 0.0).rgb;
+
+    float lb = luma(textureLod(src_tex, base_uv + vec2( 0.0, -1.0) * inv_src, 0.0).rgb);
+    float lc = luma(textureLod(src_tex, base_uv + vec2( 1.0, -1.0) * inv_src, 0.0).rgb);
+    float le = luma(textureLod(src_tex, base_uv + vec2(-1.0,  0.0) * inv_src, 0.0).rgb);
+    float lf = luma(cf);
+    float lg = luma(cg);
+    float lh = luma(textureLod(src_tex, base_uv + vec2( 2.0,  0.0) * inv_src, 0.0).rgb);
+    float li = luma(textureLod(src_tex, base_uv + vec2(-1.0,  1.0) * inv_src, 0.0).rgb);
+    float lj = luma(cj);
+    float lk = luma(ck);
+    float ll = luma(textureLod(src_tex, base_uv + vec2( 2.0,  1.0) * inv_src, 0.0).rgb);
+    float ln = luma(textureLod(src_tex, base_uv + vec2( 0.0,  2.0) * inv_src, 0.0).rgb);
+    float lo = luma(textureLod(src_tex, base_uv + vec2( 1.0,  2.0) * inv_src, 0.0).rgb);
+
+    // Estimate dominant local edge direction from central 2x2 gradients
+    float gx = ((lg - le) + (lh - lf) + (lk - li) + (ll - lj)) * 0.25;
+    float gy = ((lj - lb) + (lk - lc) + (ln - lf) + (lo - lg)) * 0.25;
+    float grad_mag = sqrt(gx * gx + gy * gy);
+
+    vec2 edge_dir = (grad_mag > 1e-4) ? vec2(-gy, gx) / grad_mag : vec2(1.0, 0.0);
+    float edge_strength = clamp((grad_mag - pc.edge_threshold) * 4.0, 0.0, 1.0);
+
+    // Accumulate 12-tap edge-directed luma
+    float lsum = 0.0;
+    float wsum = 0.0;
+
+    float w;
+    w = directional_weight(vec2( 0.0, -1.0) - f, edge_dir, 1.0, edge_strength); lsum += lb * w; wsum += w;
+    w = directional_weight(vec2( 1.0, -1.0) - f, edge_dir, 1.0, edge_strength); lsum += lc * w; wsum += w;
+    w = directional_weight(vec2(-1.0,  0.0) - f, edge_dir, 1.0, edge_strength); lsum += le * w; wsum += w;
+    w = directional_weight(vec2( 0.0,  0.0) - f, edge_dir, 1.0, edge_strength); lsum += lf * w; wsum += w;
+    w = directional_weight(vec2( 1.0,  0.0) - f, edge_dir, 1.0, edge_strength); lsum += lg * w; wsum += w;
+    w = directional_weight(vec2( 2.0,  0.0) - f, edge_dir, 1.0, edge_strength); lsum += lh * w; wsum += w;
+    w = directional_weight(vec2(-1.0,  1.0) - f, edge_dir, 1.0, edge_strength); lsum += li * w; wsum += w;
+    w = directional_weight(vec2( 0.0,  1.0) - f, edge_dir, 1.0, edge_strength); lsum += lj * w; wsum += w;
+    w = directional_weight(vec2( 1.0,  1.0) - f, edge_dir, 1.0, edge_strength); lsum += lk * w; wsum += w;
+    w = directional_weight(vec2( 2.0,  1.0) - f, edge_dir, 1.0, edge_strength); lsum += ll * w; wsum += w;
+    w = directional_weight(vec2( 0.0,  2.0) - f, edge_dir, 1.0, edge_strength); lsum += ln * w; wsum += w;
+    w = directional_weight(vec2( 1.0,  2.0) - f, edge_dir, 1.0, edge_strength); lsum += lo * w; wsum += w;
+
+    float min4 = min(min(lf, lg), min(lj, lk));
+    float max4 = max(max(lf, lg), max(lj, lk));
+    float recon_luma = clamp(lsum / max(wsum, 1e-5), min4, max4);
+
+    // Apply contrast-adaptive luma detail injection onto bilinear RGB
+    float base_luma = luma(base_rgb.rgb);
+    float delta = (recon_luma - base_luma) * pc.edge_sharpness;
+    vec3 out_rgb = clamp(base_rgb.rgb + vec3(delta), 0.0, 1.0);
+
+    imageStore(dst_img, ivec2(dst_p), vec4(out_rgb, 1.0));
+}

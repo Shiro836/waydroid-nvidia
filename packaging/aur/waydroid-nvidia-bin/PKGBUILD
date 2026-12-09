@@ -107,10 +107,13 @@ package() {
   # 1. patched waydroid (same layout as extra/waydroid)
   make -C "waydroid-$_waydroid_sha" install DESTDIR="$pkgdir" USE_NFTABLES=1
 
-  # 2. host Venus renderer (private libdir; unit sets LD_LIBRARY_PATH)
+  # 2. host Venus renderer + optional presentation sidecar (private libdir; unit sets LD_LIBRARY_PATH)
   install -Dm755 host/virgl_test_server host/virgl_render_server \
     -t "$pkgdir/usr/lib/waydroid-nvidia"
   install -Dm755 host/libvirglrenderer.so.1 -t "$pkgdir/usr/lib/waydroid-nvidia"
+  if [[ -f host/nvpresent-sidecar ]]; then
+    install -Dm755 host/nvpresent-sidecar "$pkgdir/usr/lib/waydroid-nvidia/nvpresent-sidecar"
+  fi
 
   # 3. guest stack, preserving the Android-relative lib/lib64 split. Keep this
   # allowlist explicit so a malformed release cannot silently flatten or mix

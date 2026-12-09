@@ -313,6 +313,9 @@ tar --zstd -xf "$WORK/waydroid-nvidia-guest-prebuilts-$TAG.tar.zst" -C "$WORK/gu
 for f in virgl_test_server virgl_render_server libvirglrenderer.so.1; do
     install -Dm755 "$WORK/host/$f" "$ROOT$PREFIX/$f"
 done
+if [ -f "$WORK/host/nvpresent-sidecar" ]; then
+    install -Dm755 "$WORK/host/nvpresent-sidecar" "$ROOT$PREFIX/nvpresent-sidecar"
+fi
 for rel in vendor/lib/hw/vulkan.virtio.so vendor/lib/egl/libEGL_angle.so vendor/lib/egl/libGLESv1_CM_angle.so \
            vendor/lib/egl/libGLESv2_angle.so vendor/lib64/hw/vulkan.virtio.so vendor/lib64/egl/libEGL_angle.so \
            vendor/lib64/egl/libGLESv1_CM_angle.so vendor/lib64/egl/libGLESv2_angle.so \

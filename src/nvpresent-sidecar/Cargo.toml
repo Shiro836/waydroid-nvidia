@@ -1,0 +1,24 @@
+[package]
+name = "nvpresent-sidecar"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Host-side zero-copy dma-buf Wayland Vulkan presenter with spatial upscaling and frame generation"
+
+[lib]
+name = "nvpresent_sidecar"
+path = "src/lib.rs"
+
+[[bin]]
+name = "nvpresent-probe"
+path = "src/bin/nvpresent_probe.rs"
+
+[[bin]]
+name = "nvpresent-sidecar"
+path = "src/bin/nvpresent_sidecar.rs"
+
+[[bin]]
+name = "dmabuf-client"
+path = "src/bin/dmabuf_client.rs"
+
+[dependencies]

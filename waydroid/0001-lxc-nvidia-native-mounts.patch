@@ -36,7 +36,7 @@ index 0456e59..6824aa4 100644
  class DbusInitializer(dbus.service.Object):
      def __init__(self, looper, bus, object_path, args):
 diff --git a/tools/actions/session_manager.py b/tools/actions/session_manager.py
-index 3e47fa7..1b1a48f 100644
+index 3e47fa7..33d4191 100644
 --- a/tools/actions/session_manager.py
 +++ b/tools/actions/session_manager.py
 @@ -66,10 +66,13 @@ def start(args, unlocked_cb=None, background=True):
@@ -55,6 +55,69 @@ index 3e47fa7..1b1a48f 100644
      if venus_socket:
          import socket as _socket
          sock = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+@@ -82,6 +85,25 @@ def start(args, unlocked_cb=None, background=True):
+         finally:
+             sock.close()
+ 
++    # NVIDIA host presentation sidecar (frame generation / SGSR 1 upscaling):
++    # auto-started on the host compositor and routed into the container via session["wayland_display"].
++    sidecar = None
++    if driver is not None and driver.needs_sidecar:
++        import atexit
++        sidecar_dir = session["xdg_runtime_dir"]
++        if sidecar_dir == "None" or not sidecar_dir:
++            sidecar_dir = os.path.dirname(wayland_socket_path)
++        try:
++            sidecar = nvidia_native.SidecarProcess.start(driver, sidecar_dir, wayland_display)
++        except OSError as e:
++            logging.error(str(e))
++            sys.exit(1)
++        atexit.register(sidecar.stop)
++        session["wayland_display"] = sidecar.socket_name
++        logging.info(
++            "Started nvpresent-sidecar (fg=%s, upscale=%s@%gx, socket=%s)",
++            sidecar.resolved_fg, driver.upscale, driver.render_scale, sidecar.socket_name)
++
+     waydroid_data = session["waydroid_data"]
+     if not os.path.isdir(waydroid_data):
+         os.makedirs(waydroid_data)
+@@ -111,19 +133,23 @@ def start(args, unlocked_cb=None, background=True):
+     GLib.unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGTERM, sigint_handler, None)
+     GLib.unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGUSR1, sigusr_handler, None)
+     try:
+-        tools.helpers.ipc.DBusContainerService().Start(session)
+-    except dbus.DBusException as e:
+-        logging.debug(e)
+-        if e.get_dbus_name().startswith("org.freedesktop.DBus.Python"):
+-            logging.error(e.get_dbus_message().splitlines()[-1])
+-        else:
+-            logging.error("WayDroid container is not listening")
+-        sys.exit(0)
+-
+-    services.user_manager.start(args, session, unlocked_cb)
+-    services.clipboard_manager.start(args)
+-    services.notification_manager.start(args, session)
+-    service(args, mainloop)
++        try:
++            tools.helpers.ipc.DBusContainerService().Start(session)
++        except dbus.DBusException as e:
++            logging.debug(e)
++            if e.get_dbus_name().startswith("org.freedesktop.DBus.Python"):
++                logging.error(e.get_dbus_message().splitlines()[-1])
++            else:
++                logging.error("WayDroid container is not listening")
++            sys.exit(0)
++
++        services.user_manager.start(args, session, unlocked_cb)
++        services.clipboard_manager.start(args)
++        services.notification_manager.start(args, session)
++        service(args, mainloop)
++    finally:
++        if sidecar is not None:
++            sidecar.stop()
+ 
+ def do_stop(args, looper):
+     services.user_manager.stop(args)
 diff --git a/tools/helpers/images.py b/tools/helpers/images.py
 index 36bd09b..6a7be3c 100644
 --- a/tools/helpers/images.py
@@ -213,9 +276,10 @@ index b70dcf1..8a40c5a 100644
      tools.helpers.run.user(args, command, output="background")
 diff --git a/tools/helpers/nvidia_native.py b/tools/helpers/nvidia_native.py
 new file mode 100755
+index 0000000..3eed0ef
 --- /dev/null
 +++ b/tools/helpers/nvidia_native.py
-@@ -0,0 +1,2089 @@
+@@ -0,0 +1,2527 @@
 +#!/usr/bin/env python3
 +# waydroid-nvidia-prolapse: LXC mount entries and property rules for NVIDIA-native mode.
 +# SPDX-License-Identifier: GPL-3.0-or-later
@@ -383,7 +447,13 @@ new file mode 100755
 +# instead of surfacing as an opaque failure deep inside the guest (project principle: no
 +# silent fallbacks). Every check here raises OSError with the remedy.
 +import glob
++import shutil
++import signal
++import socket as _socket
++import stat as _stat
++import subprocess
 +import sys
++import time
 +import json
 +import hashlib
 +import os
@@ -493,7 +563,42 @@ new file mode 100755
 +# Mode values of earlier configurations: refused with the new name, never aliased (the link moved too).
 +RENAMED_MODES = {"rust-driver": ("nvidia-prolapse", "/var/lib/waydroid/nvidia-rust-driver")}
 +RETIRED_KEYS = (LEGACY_ROOT_KEY, "nvidia_rust_driver_root", "nvidia_glibc_shim_root", "nvidia_venus_socket")
-+NVIDIA_KEYS = (MODE_KEY, GL_KEY, LAYOUT_KEY, INSTALL_KEY) + RETIRED_KEYS
++
++# Host presentation sidecar (frame generation + SGSR 1 upscaling) and driver-injected VRS keys.
++FRAME_GEN_KEY = "nvidia_frame_gen"
++FRAME_GEN_MODES = ("off", "auto", "smooth-motion", "optical-flow")
++DEFAULT_FRAME_GEN = "off"
++UPSCALE_KEY = "nvidia_upscale"
++UPSCALE_MODES = ("off", "sgsr1")
++DEFAULT_UPSCALE = "off"
++RENDER_SCALE_KEY = "nvidia_render_scale"
++RENDER_SCALE_MIN = 1.0
++RENDER_SCALE_MAX = 2.0
++DEFAULT_RENDER_SCALE = 1.0
++DEFAULT_UPSCALE_SCALE = 1.333
++VRS_KEY = "nvidia_vrs"
++VRS_MODES = ("off", "auto", "2x2", "2x1", "1x2")
++DEFAULT_VRS = "off"
++VRS_PROPERTY = "persist.waydroid.nvk_force_vrs"
++VRS_DEBUG_PROPERTY = "debug.nvk.force_vrs"
++
++SIDECAR_SOCKET = "waydroid-nvpresent"
++SIDECAR_ENV = "WAYDROID_NVPRESENT_SIDECAR"
++SIDECAR_PATHS = (
++    "/usr/libexec/waydroid-nvpresent",
++    "/usr/lib/waydroid-nvidia/nvpresent-sidecar",
++)
++PROC_GPUS = "/proc/driver/nvidia/gpus"
++VULKAN_IMPLICIT_LAYER_DIRS = (
++    "/usr/share/vulkan/implicit_layer.d",
++    "/etc/vulkan/implicit_layer.d",
++)
++SMOOTH_MOTION_LIB = "libnvidia-present.so"
++SMOOTH_MOTION_LAYER = "VK_LAYER_NV_present"
++OPTICAL_FLOW_LIBS = ("libnvidia-opticalflow.so.1", "libnvidia-opticalflow.so")
++
++NVIDIA_KEYS = (MODE_KEY, GL_KEY, LAYOUT_KEY, INSTALL_KEY,
++               FRAME_GEN_KEY, UPSCALE_KEY, RENDER_SCALE_KEY, VRS_KEY) + RETIRED_KEYS
 +CFG_PATH = "/var/lib/waydroid/waydroid.cfg"
 +SWITCH_TOOL = "dev/driver-mode set MODE [--native-gl on|off] (waydroid-nvidia checkout)"
 +GL_NAMES = {"angle": "ANGLE on the Vulkan HAL", "nvnative": "NVIDIA's own GLES through our EGL front",
@@ -504,9 +609,15 @@ new file mode 100755
 +    """The NVIDIA driver selection of one waydroid.cfg, validated (driver_mode()). `link` is the fixed
 +    convention path, `root` its resolved real target (what config_nodes carries)."""
 +
-+    def __init__(self, mode, root, native_gl, egl, venus_socket, link=None, install=None):
++    def __init__(self, mode, root, native_gl, egl, venus_socket, link=None, install=None,
++                 frame_gen=DEFAULT_FRAME_GEN, upscale=DEFAULT_UPSCALE,
++                 render_scale=DEFAULT_RENDER_SCALE, vrs=DEFAULT_VRS):
 +        self.mode, self.root, self.native_gl, self.egl, self.venus_socket = mode, root, native_gl, egl, venus_socket
 +        self.link, self.install = link, install
++        self.frame_gen = frame_gen
++        self.upscale = upscale
++        self.render_scale = render_scale
++        self.vrs = vrs
 +
 +    @property
 +    def native(self):
@@ -522,9 +633,16 @@ new file mode 100755
 +        """Mounts waydroid-nvidia's layout-2 guest files (ANGLE/hwcomposer/surfaceflinger from nv/guest)."""
 +        return not self.vendor_image
 +
++    @property
++    def needs_sidecar(self):
++        """True when host frame generation or SGSR 1 upscaling requires nvpresent-sidecar."""
++        return self.frame_gen != "off" or self.upscale != "off"
++
 +    def __repr__(self):
-+        return "DriverMode({!r}, {!r}, native_gl={!r}, egl={!r}, install={!r})".format(
-+            self.mode, self.root, self.native_gl, self.egl, self.install)
++        return ("DriverMode({!r}, {!r}, native_gl={!r}, egl={!r}, install={!r}, "
++                "frame_gen={!r}, upscale={!r}, render_scale={!r}, vrs={!r})").format(
++            self.mode, self.root, self.native_gl, self.egl, self.install,
++            self.frame_gen, self.upscale, self.render_scale, self.vrs)
 +
 +
 +def _cfg_error(text):
@@ -636,6 +754,33 @@ new file mode 100755
 +    if gl not in ("on", "off"):
 +        raise _cfg_error("{} = {} must be on or off (off = ANGLE)".format(GL_KEY, gl))
 +    native_gl = gl == "on"
++    frame_gen = waydroid.get(FRAME_GEN_KEY) or DEFAULT_FRAME_GEN
++    if frame_gen not in FRAME_GEN_MODES:
++        raise _cfg_error("{} = {} must be one of {}".format(FRAME_GEN_KEY, frame_gen, ", ".join(FRAME_GEN_MODES)))
++    upscale = waydroid.get(UPSCALE_KEY) or DEFAULT_UPSCALE
++    if upscale not in UPSCALE_MODES:
++        raise _cfg_error("{} = {} must be one of {}".format(UPSCALE_KEY, upscale, ", ".join(UPSCALE_MODES)))
++    raw_scale = waydroid.get(RENDER_SCALE_KEY)
++    if raw_scale is None or raw_scale == "":
++        render_scale = DEFAULT_UPSCALE_SCALE if upscale == "sgsr1" else DEFAULT_RENDER_SCALE
++    else:
++        try:
++            render_scale = float(raw_scale)
++        except ValueError:
++            raise _cfg_error("{} = {!r} must be a number between {} and {}".format(
++                RENDER_SCALE_KEY, raw_scale, RENDER_SCALE_MIN, RENDER_SCALE_MAX))
++        if not (RENDER_SCALE_MIN <= render_scale <= RENDER_SCALE_MAX):
++            raise _cfg_error("{} = {} must be between {} and {}".format(
++                RENDER_SCALE_KEY, raw_scale, RENDER_SCALE_MIN, RENDER_SCALE_MAX))
++        if upscale == "off" and render_scale > RENDER_SCALE_MIN:
++            raise _cfg_error("{} = {} requires {} = sgsr1 (use --upscale sgsr1 or --scale 1.0)".format(
++                RENDER_SCALE_KEY, raw_scale, UPSCALE_KEY))
++    vrs = waydroid.get(VRS_KEY) or DEFAULT_VRS
++    if vrs not in VRS_MODES:
++        raise _cfg_error("{} = {} must be one of {}".format(VRS_KEY, vrs, ", ".join(VRS_MODES)))
++    if vrs != "off" and mode != "nvidia-prolapse":
++        raise _cfg_error("{} = {} is only available in nvidia-prolapse mode (NVK driver); {} mode does not "
++                         "use NVK. Set {} = off".format(VRS_KEY, vrs, mode, VRS_KEY))
 +    install = waydroid.get(INSTALL_KEY)
 +    if mode != "nvidia-prolapse" and install:
 +        raise _cfg_error("{} = {} belongs to {} = nvidia-prolapse; delete it for {}".format(
@@ -650,12 +795,14 @@ new file mode 100755
 +        if install == "vendor-image":
 +            # what the image carries is checked against the setup's record by check_vendor_image() (root,
 +            # generator time); nvrm availability is part of that record
-+            return DriverMode(mode, None, native_gl, NVRM_EGL if native_gl else "angle", None, install=install)
++            return DriverMode(mode, None, native_gl, NVRM_EGL if native_gl else "angle", None, install=install,
++                              frame_gen=frame_gen, upscale=upscale, render_scale=render_scale, vrs=vrs)
 +    if mode == "venus":
 +        if native_gl:
 +            raise _cfg_error("{} = on is not available in venus mode (Venus has no GL driver of its own, GLES is "
 +                             "ANGLE on Venus); only glibc-shim mode has native GL. Set {} = off".format(GL_KEY, GL_KEY))
-+        return DriverMode(mode, None, False, "angle", VENUS_SOCKET)
++        return DriverMode(mode, None, False, "angle", VENUS_SOCKET,
++                          frame_gen=frame_gen, upscale=upscale, render_scale=render_scale, vrs=vrs)
 +    link, root = root_link(mode)
 +    source = os.path.exists(os.path.join(root, SOURCE_RM_MANIFEST))
 +    if mode == "nvidia-prolapse":
@@ -663,14 +810,16 @@ new file mode 100755
 +            raise OSError("NVIDIA driver mode nvidia-prolapse: {} -> {} has no {}: it is not a source NVK + Rust RM "
 +                          "root. Set it with {}".format(link, root, SOURCE_RM_MANIFEST, LINK_SETTERS[mode]))
 +        egl = _prolapse_gl(root) if native_gl else "angle"
-+        return DriverMode(mode, root, native_gl, egl, None, link, install=install)
++        return DriverMode(mode, root, native_gl, egl, None, link, install=install,
++                          frame_gen=frame_gen, upscale=upscale, render_scale=render_scale, vrs=vrs)
 +    else:
 +        if source:
 +            raise OSError("NVIDIA driver mode glibc-shim: {} -> {} is a source NVK + Rust RM root ({}); glibc-shim "
 +                          "needs the blob staging root. Set it with {}".format(
 +                              link, root, SOURCE_RM_MANIFEST, LINK_SETTERS[mode]))
 +        egl = "nvnative" if native_gl else "angle"
-+    return DriverMode(mode, root, native_gl, egl, None, link)
++    return DriverMode(mode, root, native_gl, egl, None, link,
++                      frame_gen=frame_gen, upscale=upscale, render_scale=render_scale, vrs=vrs)
 +
 +
 +# waydroid-nvidia's guest layout 2 (lxc.py mounts these from ANGLE_GUEST_ROOT in venus mode; the native
@@ -715,8 +864,16 @@ new file mode 100755
 +        where = "vendor image, {} = vendor-image".format(INSTALL_KEY)
 +    else:
 +        where = "root {} -> {}".format(dm.link, dm.root)
-+    return "NVIDIA driver mode: {} ({}); GL: {} (ro.hardware.egl={}, {} = {})".format(
-+        dm.mode, where, GL_NAMES[dm.egl], dm.egl, GL_KEY, "on" if dm.native_gl else "off")
++    extras = []
++    if dm.frame_gen != "off":
++        extras.append("frame-gen={}".format(dm.frame_gen))
++    if dm.upscale != "off":
++        extras.append("upscale={}@{:g}x".format(dm.upscale, dm.render_scale))
++    if dm.vrs != "off":
++        extras.append("vrs={}".format(dm.vrs))
++    tail = ("; " + ", ".join(extras)) if extras else ""
++    return "NVIDIA driver mode: {} ({}); GL: {} (ro.hardware.egl={}, {} = {}){}".format(
++        dm.mode, where, GL_NAMES[dm.egl], dm.egl, GL_KEY, "on" if dm.native_gl else "off", tail)
 +
 +
 +# The core properties every mode decides (value None = absent in that mode).
@@ -731,19 +888,22 @@ new file mode 100755
 +#  so system_server aborts at fork with "JNI FatalError called: (system_server) Not allowlisted (39):
 +#  /dev/nvidiactl". Venus mode opens no /dev/nvidia* in the guest and keeps the preload (baseline).
 +CORE_PROPERTIES = ("ro.hardware.vulkan", "ro.hardware.egl", "ro.zygote.disable_gl_preload", "mesa.vn.debug",
-+                   "mesa.vtest.socket.name")
++                   "mesa.vtest.socket.name", VRS_PROPERTY, VRS_DEBUG_PROPERTY)
 +
 +
 +def mode_properties(dm):
 +    """[(key, value or None)] the mode writes into waydroid_base.prop (None: the key must be absent)."""
++    vrs_val = dm.vrs if dm.vrs != "off" else None
++    vrs_props = [(VRS_PROPERTY, vrs_val), (VRS_DEBUG_PROPERTY, vrs_val)]
 +    if dm.mode == "venus":
 +        # waydroid-nvidia-setup's values; the socket directory is bound at dev/venus (lxc.py).
 +        props = [("ro.hardware.vulkan", "virtio"), ("ro.hardware.egl", "angle"),
 +                 ("ro.zygote.disable_gl_preload", None), ("mesa.vn.debug", "vtest"),
-+                 ("mesa.vtest.socket.name", "/dev/venus/" + os.path.basename(dm.venus_socket))]
++                 ("mesa.vtest.socket.name", "/dev/venus/" + os.path.basename(dm.venus_socket))] + vrs_props
 +        return props + list(MEDIA_BASE_PROPERTIES)
 +    props = [("ro.hardware.vulkan", "nvidia"), ("ro.hardware.egl", dm.egl),
-+             ("ro.zygote.disable_gl_preload", "true"), ("mesa.vn.debug", None), ("mesa.vtest.socket.name", None)]
++             ("ro.zygote.disable_gl_preload", "true"), ("mesa.vn.debug", None),
++             ("mesa.vtest.socket.name", None)] + vrs_props
 +    if dm.vendor_image:
 +        return props + list(MEDIA_BASE_PROPERTIES)     # the image always carries the gated Codec2 service
 +    return props + base_properties(dm.root)
@@ -2222,6 +2382,335 @@ new file mode 100755
 +                          "not available"))
 +
 +
++# ---------------------------------------------------------------- host frame-gen / upscaling sidecar
++
++_SMOOTH_MOTION_GPU_RE = re.compile(
++    r"\b(?:RTX\s+(?:[45]0\d{2}|PRO\b|\d{3,4}\s+(?:Ada|Blackwell))|L40?S?)\b",
++    re.IGNORECASE,
++)
++_OPTICAL_FLOW_GPU_RE = re.compile(r"\b(?:RTX|L40?S?|T4)\b", re.IGNORECASE)
++
++
++def host_gpu_models(proc_gpus=None):
++    """NVIDIA GPU model strings from /proc/driver/nvidia/gpus/*/information."""
++    root = proc_gpus or PROC_GPUS
++    models = []
++    for path in sorted(glob.glob(os.path.join(root, "*", "information"))):
++        try:
++            with open(path) as f:
++                for line in f:
++                    if line.startswith("Model:"):
++                        model = line.split(":", 1)[1].strip()
++                        if model:
++                            models.append(model)
++                        break
++        except OSError:
++            continue
++    return models
++
++
++def gpu_supports_smooth_motion(models):
++    return any(_SMOOTH_MOTION_GPU_RE.search(m) for m in models)
++
++
++def gpu_supports_optical_flow(models):
++    return any(_OPTICAL_FLOW_GPU_RE.search(m) for m in models)
++
++
++def _ld_cache_has_lib(cache, prefix, bits=64):
++    want = LD_CACHE_FLAGS[bits]
++    for flags, name, path in cache:
++        if flags != want:
++            continue
++        if (name == prefix or name.startswith(prefix + ".")) and os.path.exists(path):
++            return path
++    return None
++
++
++def host_has_smooth_motion_layer(ld_cache=None, layer_dirs=None):
++    """True when the host has libnvidia-present.so and the VK_LAYER_NV_present implicit layer JSON."""
++    try:
++        cache = read_ld_cache() if ld_cache is None else ld_cache
++    except OSError:
++        cache = []
++    if not _ld_cache_has_lib(cache, SMOOTH_MOTION_LIB, 64):
++        return False
++    dirs = VULKAN_IMPLICIT_LAYER_DIRS if layer_dirs is None else layer_dirs
++    for d in dirs:
++        for path in sorted(glob.glob(os.path.join(d, "*.json"))):
++            try:
++                with open(path) as f:
++                    if SMOOTH_MOTION_LAYER in f.read():
++                        return True
++            except OSError:
++                continue
++    return False
++
++
++def host_has_optical_flow_lib(ld_cache=None):
++    """True when the host has libnvidia-opticalflow.so(.1) in ld.so.cache."""
++    try:
++        cache = read_ld_cache() if ld_cache is None else ld_cache
++    except OSError:
++        cache = []
++    return any(_ld_cache_has_lib(cache, name, 64) for name in OPTICAL_FLOW_LIBS)
++
++
++def resolve_frame_gen(requested, proc_gpus=None, ld_cache=None, layer_dirs=None):
++    """Resolve nvidia_frame_gen (off|auto|smooth-motion|optical-flow) to a concrete backend
++    ('off', 'smooth-motion', or 'optical-flow') after verifying host GPU and library support.
++    Never falls back silently: raises OSError naming the detected GPU, missing capability, and remedy."""
++    if requested not in FRAME_GEN_MODES:
++        raise OSError("NVIDIA frame generation: unknown {} = {!r}; use one of {}".format(
++            FRAME_GEN_KEY, requested, ", ".join(FRAME_GEN_MODES)))
++    if requested == "off":
++        return "off"
++
++    models = host_gpu_models(proc_gpus)
++    gpu_desc = ", ".join(models) if models else "no NVIDIA GPU in {}".format(proc_gpus or PROC_GPUS)
++    sm_gpu = gpu_supports_smooth_motion(models)
++    of_gpu = gpu_supports_optical_flow(models)
++    sm_lib = host_has_smooth_motion_layer(ld_cache=ld_cache, layer_dirs=layer_dirs)
++    of_lib = host_has_optical_flow_lib(ld_cache=ld_cache)
++
++    if requested == "smooth-motion":
++        if not sm_gpu:
++            raise OSError(
++                "NVIDIA frame generation: smooth-motion requires an RTX 40/50 (Ada/Blackwell) GPU "
++                "(detected: {}). Remedy: sudo waydroid-nvidia-setup --frame-gen optical-flow "
++                "(RTX 20-50) or --frame-gen off".format(gpu_desc))
++        if not sm_lib:
++            raise OSError(
++                "NVIDIA frame generation: smooth-motion requires {} and {} in Vulkan implicit layers "
++                "(detected GPU: {}). Remedy: update nvidia-utils, or use "
++                "sudo waydroid-nvidia-setup --frame-gen optical-flow / --frame-gen off".format(
++                    SMOOTH_MOTION_LIB, SMOOTH_MOTION_LAYER, gpu_desc))
++        return "smooth-motion"
++
++    if requested == "optical-flow":
++        if not of_gpu:
++            raise OSError(
++                "NVIDIA frame generation: optical-flow requires an RTX 20-50 (Turing or newer) GPU "
++                "(detected: {}). Remedy: sudo waydroid-nvidia-setup --frame-gen off".format(gpu_desc))
++        if not of_lib:
++            raise OSError(
++                "NVIDIA frame generation: optical-flow requires {} in the host loader cache "
++                "(detected GPU: {}). Remedy: install/update nvidia-utils, or use "
++                "sudo waydroid-nvidia-setup --frame-gen off".format(OPTICAL_FLOW_LIBS[0], gpu_desc))
++        return "optical-flow"
++
++    # requested == "auto"
++    if sm_gpu and sm_lib:
++        return "smooth-motion"
++    if of_gpu and of_lib:
++        return "optical-flow"
++    reasons = []
++    if not sm_gpu:
++        reasons.append("smooth-motion needs RTX 40/50")
++    elif not sm_lib:
++        reasons.append("smooth-motion missing {}/{}".format(SMOOTH_MOTION_LIB, SMOOTH_MOTION_LAYER))
++    if not of_gpu:
++        reasons.append("optical-flow needs RTX 20-50")
++    elif not of_lib:
++        reasons.append("optical-flow missing {}".format(OPTICAL_FLOW_LIBS[0]))
++    raise OSError(
++        "NVIDIA frame generation: --frame-gen auto found no supported backend on this host "
++        "(GPU: {}; {}). Remedy: update your NVIDIA driver or disable frame generation with "
++        "sudo waydroid-nvidia-setup --frame-gen off".format(gpu_desc, "; ".join(reasons)))
++
++
++def find_sidecar_binary(extra_paths=()):
++    """Locate the nvpresent-sidecar host executable. Raises OSError with remedy when absent."""
++    env_bin = os.environ.get(SIDECAR_ENV)
++    if env_bin:
++        if os.path.isfile(env_bin) and os.access(env_bin, os.X_OK):
++            return env_bin
++        raise OSError("{}={!r} is not an executable file".format(SIDECAR_ENV, env_bin))
++
++    candidates = list(SIDECAR_PATHS) + list(extra_paths)
++    # Dev checkout fallback relative to this file (works for both waydroid/nvidia_native.py and build/waydroid/...).
++    here = os.path.dirname(os.path.realpath(__file__))
++    cur = here
++    for _ in range(5):
++        for rel in (
++            os.path.join("src", "nvpresent-sidecar", "target", "release", "nvpresent-sidecar"),
++            os.path.join("tools", "nvpresent-sidecar", "target", "release", "nvpresent-sidecar"),
++        ):
++            cand = os.path.join(cur, rel)
++            if cand not in candidates:
++                candidates.append(cand)
++        parent = os.path.dirname(cur)
++        if parent == cur:
++            break
++        cur = parent
++
++    which_bin = shutil.which("nvpresent-sidecar")
++    if which_bin and which_bin not in candidates:
++        candidates.append(which_bin)
++
++    for path in candidates:
++        if os.path.isfile(path) and os.access(path, os.X_OK):
++            return path
++    raise OSError(
++        "nvpresent-sidecar binary not found (searched: {}). Remedy: reinstall waydroid-nvidia, "
++        "build with build/nvpresent-sidecar/build.sh, or disable frame-gen/upscaling with "
++        "sudo waydroid-nvidia-setup --frame-gen off --upscale off".format(", ".join(candidates[:4])))
++
++
++def sidecar_command(dm, binary, socket_name=SIDECAR_SOCKET, resolved_fg=None):
++    """Build the nvpresent-sidecar argv for DriverMode `dm`."""
++    fg = resolved_fg if resolved_fg is not None else dm.frame_gen
++    if fg == "off":
++        fg_arg = "none"
++    elif fg in ("smooth-motion", "optical-flow"):
++        fg_arg = fg
++    else:
++        raise OSError("sidecar_command requires resolved frame_gen (not {!r})".format(fg))
++    upscale_arg = "sgsr1" if dm.upscale == "sgsr1" else "none"
++    present_mode = "mailbox" if fg_arg == "optical-flow" else "fifo"
++    return [
++        binary,
++        "--socket", socket_name,
++        "--upscale", upscale_arg,
++        "--scale", "{:.4f}".format(dm.render_scale),
++        "--fg", fg_arg,
++        "--present-mode", present_mode,
++    ]
++
++
++class SidecarProcess:
++    """Lifecycle wrapper for nvpresent-sidecar during a Waydroid session."""
++
++    def __init__(self, proc, socket_name, socket_path, log_path, log_fp, resolved_fg):
++        self.proc = proc
++        self.socket_name = socket_name
++        self.socket_path = socket_path
++        self.log_path = log_path
++        self._log_fp = log_fp
++        self.resolved_fg = resolved_fg
++        self._stopped = False
++
++    @classmethod
++    def start(cls, dm, xdg_runtime_dir, host_wayland_display, binary=None,
++              socket_name=SIDECAR_SOCKET, timeout=10.0,
++              proc_gpus=None, ld_cache=None, layer_dirs=None):
++        resolved_fg = resolve_frame_gen(dm.frame_gen, proc_gpus=proc_gpus,
++                                        ld_cache=ld_cache, layer_dirs=layer_dirs)
++        exe = binary or find_sidecar_binary()
++        sock_path = os.path.join(xdg_runtime_dir, socket_name)
++
++        if os.path.exists(sock_path):
++            probe = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
++            try:
++                probe.connect(sock_path)
++            except OSError:
++                try:
++                    os.unlink(sock_path)
++                except OSError as e:
++                    raise OSError("cannot remove stale sidecar socket {}: {}".format(sock_path, e))
++            else:
++                raise OSError(
++                    "sidecar socket {} is already accepting connections; stop the existing "
++                    "nvpresent-sidecar or waydroid session first".format(sock_path))
++            finally:
++                probe.close()
++
++        cmd = sidecar_command(dm, exe, socket_name=socket_name, resolved_fg=resolved_fg)
++        env = dict(os.environ)
++        env["XDG_RUNTIME_DIR"] = xdg_runtime_dir
++        env["WAYLAND_DISPLAY"] = host_wayland_display
++        log_path = os.path.join(xdg_runtime_dir, "{}.log".format(socket_name))
++        log_fp = open(log_path, "wb")
++        try:
++            proc = subprocess.Popen(cmd, env=env, stdout=log_fp, stderr=subprocess.STDOUT)
++        except OSError as e:
++            log_fp.close()
++            raise OSError("failed to launch {}: {}".format(exe, e))
++
++        inst = cls(proc, socket_name, sock_path, log_path, log_fp, resolved_fg)
++        deadline = time.monotonic() + timeout
++        while time.monotonic() < deadline:
++            rc = proc.poll()
++            if rc is not None:
++                inst.stop()
++                tail = ""
++                try:
++                    with open(log_path, "r", errors="replace") as lf:
++                        tail = lf.read().strip()[-400:]
++                except OSError:
++                    pass
++                raise OSError("nvpresent-sidecar exited early (code {}): {}".format(
++                    rc, tail or "see {}".format(log_path)))
++            try:
++                st = os.stat(sock_path)
++                if _stat.S_ISSOCK(st.st_mode):
++                    return inst
++            except OSError:
++                pass
++            time.sleep(0.05)
++
++        inst.stop()
++        raise OSError("nvpresent-sidecar did not create {} within {:.1f}s (log: {})".format(
++            sock_path, timeout, log_path))
++
++    def stop(self, timeout=5.0):
++        if self._stopped:
++            return
++        self._stopped = True
++        try:
++            if self.proc.poll() is None:
++                self.proc.send_signal(signal.SIGTERM)
++                try:
++                    self.proc.wait(timeout=timeout)
++                except subprocess.TimeoutExpired:
++                    self.proc.kill()
++                    self.proc.wait(timeout=2.0)
++        except OSError:
++            pass
++        finally:
++            try:
++                self._log_fp.close()
++            except OSError:
++                pass
++
++
++def format_status(waydroid, proc_gpus=None, ld_cache=None, layer_dirs=None):
++    """Human-readable status block for waydroid-nvidia-setup --status."""
++    dm = driver_mode(waydroid)
++    if dm is None:
++        return "Driver mode:  stock Waydroid (no nvidia_* keys configured)\n"
++    lines = [
++        "Driver mode:  {} ({})".format(dm.mode, dm.install or "staged"),
++        "GLES:         {} ({} = {})".format(GL_NAMES[dm.egl], GL_KEY, "on" if dm.native_gl else "off"),
++    ]
++    if dm.frame_gen == "off":
++        fg_line = "off"
++    else:
++        try:
++            resolved = resolve_frame_gen(dm.frame_gen, proc_gpus=proc_gpus,
++                                         ld_cache=ld_cache, layer_dirs=layer_dirs)
++            fg_line = "{} -> {}".format(dm.frame_gen, resolved) if dm.frame_gen == "auto" else resolved
++        except OSError as e:
++            fg_line = "{} (UNAVAILABLE: {})".format(dm.frame_gen, e)
++    lines.append("Frame gen:    {}".format(fg_line))
++    if dm.upscale == "off":
++        lines.append("Upscale:      off (render scale 1.0x)")
++    else:
++        lines.append("Upscale:      {} (render scale {:g}x -> ~{}% guest res)".format(
++            dm.upscale, dm.render_scale, int(round(100.0 / dm.render_scale))))
++    lines.append("Driver VRS:   {}{}".format(
++        dm.vrs, " ({}={})".format(VRS_PROPERTY, dm.vrs) if dm.vrs != "off" else ""))
++    if dm.needs_sidecar:
++        try:
++            exe = find_sidecar_binary()
++            lines.append("Sidecar:      {} (auto-started on 'waydroid session start')".format(exe))
++        except OSError as e:
++            lines.append("Sidecar:      MISSING ({})".format(e))
++    else:
++        lines.append("Sidecar:      inactive (enabled when --frame-gen or --upscale is set)")
++    return "\n".join(lines) + "\n"
++
++
 +def load_cfg(path):
 +    """[waydroid] and [properties] of a waydroid.cfg as dicts (configparser, as tools.config does)."""
 +    import configparser
@@ -2258,6 +2747,10 @@ new file mode 100755
 +    parser.add_argument("--cfg", help="check a waydroid.cfg (mode, [properties], generator); announce on stderr")
 +    parser.add_argument("--describe", action="store_true",
 +                        help="with --cfg: print mode/root/gl/egl and the derived properties (no generator run)")
++    parser.add_argument("--status", action="store_true",
++                        help="with --cfg: print human-readable status (mode, GLES, frame-gen, upscale, VRS)")
++    parser.add_argument("--resolve-frame-gen", choices=FRAME_GEN_MODES, metavar="MODE",
++                        help="validate host GPU and libraries for MODE and print the concrete backend")
 +    parser.add_argument("--host-closure", type=int, choices=(32, 64), metavar="BITS",
 +                        help="print '<soname> <host path>' for each NVIDIA driver library glibc-shim binds for "
 +                             "that ABI (64 or 32), found through the loader cache at the kernel module's version")
@@ -2265,6 +2758,9 @@ new file mode 100755
 +                        help="print the per-session display properties a container start would derive for "
 +                             "PROPFILE (e.g. /var/lib/waydroid/waydroid_base.prop) on this host now")
 +    args = parser.parse_args(argv)
++    if args.resolve_frame_gen:
++        print(resolve_frame_gen(args.resolve_frame_gen))
++        return
 +    if args.host_closure:
 +        for name, path in host_closure(driver_version(), args.host_closure):
 +            print(name, path)
@@ -2283,11 +2779,17 @@ new file mode 100755
 +    if args.cfg:
 +        if args.root:
 +            parser.error("give either ROOT or --cfg")
++        if args.status:
++            waydroid, _ = load_cfg(args.cfg)
++            print(format_status(waydroid), end="")
++            return
 +        dm, entries = check_cfg(args.cfg, nodes=not args.describe)
 +        print(announce(dm), file=sys.stderr)
 +        if args.describe:
-+            print("mode={}\ninstall={}\nlink={}\nroot={}\nnative_gl={}\negl={}".format(
-+                dm.mode, dm.install or "", dm.link or "", dm.root or "", "on" if dm.native_gl else "off", dm.egl))
++            print("mode={}\ninstall={}\nlink={}\nroot={}\nnative_gl={}\negl={}\nframe_gen={}\nupscale={}\nrender_scale={:g}\nvrs={}".format(
++                dm.mode, dm.install or "", dm.link or "", dm.root or "",
++                "on" if dm.native_gl else "off", dm.egl,
++                dm.frame_gen, dm.upscale, dm.render_scale, dm.vrs))
 +            for k, v in mode_properties(dm):
 +                print("prop.{}={}".format(k, v if v is not None else ""))
 +        else:

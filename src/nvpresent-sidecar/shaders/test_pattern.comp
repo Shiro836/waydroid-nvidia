@@ -1,0 +1,58 @@
+#version 450
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(set = 0, binding = 0, rgba8) writeonly uniform image2D dst_img;
+
+layout(push_constant) uniform Push {
+    uint width;
+    uint height;
+    uint frame_idx;
+    float time_sec;
+} pc;
+
+void main() {
+    uvec2 p = gl_GlobalInvocationID.xy;
+    if (p.x >= pc.width || p.y >= pc.height) return;
+
+    vec2 uv = (vec2(p) + 0.5) / vec2(float(pc.width), float(pc.height));
+
+    // Smoothly scrolling background texture + high-contrast moving objects
+    // so optical flow and frame-generation models have rich motion cues.
+    float scroll = fract(pc.time_sec * 0.35);
+    vec2 suv = fract(uv + vec2(scroll, scroll * 0.25));
+
+    float grid_x = smoothstep(0.46, 0.50, abs(fract(suv.x * 16.0) - 0.5));
+    float grid_y = smoothstep(0.46, 0.50, abs(fract(suv.y * 9.0) - 0.5));
+    float grid = max(grid_x, grid_y);
+
+    vec3 bg = mix(
+        vec3(0.08 + 0.18 * uv.x, 0.10 + 0.16 * uv.y, 0.18 + 0.22 * (1.0 - uv.x)),
+        vec3(0.28, 0.35, 0.48),
+        grid * 0.45
+    );
+
+    // Moving bright vertical bar sweeping smoothly across the viewport
+    float bar_x = fract(pc.time_sec * 0.45);
+    float dist_bar = abs(uv.x - bar_x);
+    dist_bar = min(dist_bar, 1.0 - dist_bar);
+    float bar = smoothstep(0.032, 0.024, dist_bar);
+    vec3 col = mix(bg, vec3(0.95, 0.78, 0.18), bar);
+
+    // Orbiting high-contrast circle for 2D motion vectors
+    vec2 center = vec2(0.5 + 0.28 * cos(pc.time_sec * 1.8), 0.5 + 0.24 * sin(pc.time_sec * 1.8));
+    float aspect = float(pc.width) / float(pc.height);
+    vec2 d = (uv - center) * vec2(aspect, 1.0);
+    float r = length(d);
+    float circle = smoothstep(0.11, 0.102, r);
+    float ring = smoothstep(0.075, 0.068, abs(r - 0.055));
+    col = mix(col, vec3(0.15, 0.85, 0.95), circle);
+    col = mix(col, vec3(0.98, 0.25, 0.35), circle * ring);
+
+    // Fine diagonal edges in bottom-left for spatial upscaler sharpness testing
+    if (uv.x < 0.25 && uv.y > 0.72) {
+        float stripes = step(0.5, fract((uv.x * 38.0 + uv.y * 24.0) + pc.time_sec * 2.0));
+        col = mix(vec3(0.05), vec3(0.95), stripes);
+    }
+
+    imageStore(dst_img, ivec2(p), vec4(col, 1.0));
+}

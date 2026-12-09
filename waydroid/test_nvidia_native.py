@@ -846,16 +846,20 @@ CORE_BY_MODE = {
     # (mode, native_gl): the core properties make_base_props must write (None = absent)
     ("nvidia-prolapse", "off"): {"ro.hardware.vulkan": "nvidia", "ro.hardware.egl": "angle",
                              "ro.zygote.disable_gl_preload": "true", "mesa.vn.debug": None,
-                             "mesa.vtest.socket.name": None},
+                             "mesa.vtest.socket.name": None,
+                             "persist.waydroid.nvk_force_vrs": None, "debug.nvk.force_vrs": None},
     ("glibc-shim", "off"): {"ro.hardware.vulkan": "nvidia", "ro.hardware.egl": "angle",
                             "ro.zygote.disable_gl_preload": "true", "mesa.vn.debug": None,
-                            "mesa.vtest.socket.name": None},
+                            "mesa.vtest.socket.name": None,
+                            "persist.waydroid.nvk_force_vrs": None, "debug.nvk.force_vrs": None},
     ("glibc-shim", "on"): {"ro.hardware.vulkan": "nvidia", "ro.hardware.egl": "nvnative",
                            "ro.zygote.disable_gl_preload": "true", "mesa.vn.debug": None,
-                           "mesa.vtest.socket.name": None},
+                           "mesa.vtest.socket.name": None,
+                           "persist.waydroid.nvk_force_vrs": None, "debug.nvk.force_vrs": None},
     ("venus", "off"): {"ro.hardware.vulkan": "virtio", "ro.hardware.egl": "angle",
                        "ro.zygote.disable_gl_preload": None, "mesa.vn.debug": "vtest",
-                       "mesa.vtest.socket.name": "/dev/venus/venus.sock"},
+                       "mesa.vtest.socket.name": "/dev/venus/venus.sock",
+                       "persist.waydroid.nvk_force_vrs": None, "debug.nvk.force_vrs": None},
 }
 REFUSED_GL = {"nvidia-prolapse": "not available in nvidia-prolapse mode", "venus": "only glibc-shim mode has native GL"}
 
@@ -2295,6 +2299,215 @@ class VendorImageLxcTest(LxcIntegrationTest):
 for _name in [n for n in dir(LxcIntegrationTest) if n.startswith("test_")]:   # only its setUp/helpers are reused
     if _name not in VendorImageLxcTest.__dict__:
         setattr(VendorImageLxcTest, _name, None)
+
+
+class FrameGenUpscaleVrsTest(unittest.TestCase):
+    """Validation, host capability resolution, VRS property derivation, and sidecar lifecycle."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.top = self._tmp.name
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _cfg(self, mode="nvidia-prolapse", **extra):
+        w = {"nvidia_driver_mode": mode, "nvidia_native_gl": "off"}
+        if mode == "nvidia-prolapse":
+            w["nvidia_prolapse_install"] = "vendor-image"
+        w.update(extra)
+        return w
+
+    def _fake_proc_gpus(self, *models):
+        root = os.path.join(self.top, "gpus")
+        os.makedirs(root, exist_ok=True)
+        for i, model in enumerate(models):
+            d = os.path.join(root, "0000:0{}:00.0".format(i + 1))
+            os.makedirs(d, exist_ok=True)
+            with open(os.path.join(d, "information"), "w") as f:
+                f.write("Model:\t\t {}\nDevice Minor:\t {}\n".format(model, i))
+        return root
+
+    def _fake_layer_dir(self, has_nv_present=True):
+        d = os.path.join(self.top, "layers")
+        os.makedirs(d, exist_ok=True)
+        if has_nv_present:
+            with open(os.path.join(d, "nvidia_layers.json"), "w") as f:
+                f.write('{"layer": {"name": "VK_LAYER_NV_present"}}')
+        return [d]
+
+    def _fake_ld_cache(self, *sonames):
+        lib_dir = os.path.join(self.top, "libs")
+        os.makedirs(lib_dir, exist_ok=True)
+        entries = []
+        for name in sonames:
+            p = os.path.join(lib_dir, name)
+            touch(p, b"\x7fELF")
+            entries.append((nn.LD_CACHE_FLAGS[64], name, p))
+        return entries
+
+    def test_defaults_and_sidecar_flag(self):
+        dm = nn.driver_mode(self._cfg())
+        self.assertEqual(dm.frame_gen, "off")
+        self.assertEqual(dm.upscale, "off")
+        self.assertEqual(dm.render_scale, 1.0)
+        self.assertEqual(dm.vrs, "off")
+        self.assertFalse(dm.needs_sidecar)
+
+    def test_upscale_scale_defaults_and_validation(self):
+        dm = nn.driver_mode(self._cfg(nvidia_upscale="sgsr1"))
+        self.assertAlmostEqual(dm.render_scale, 1.333)
+        self.assertTrue(dm.needs_sidecar)
+
+        dm2 = nn.driver_mode(self._cfg(nvidia_upscale="sgsr1", nvidia_render_scale="1.5"))
+        self.assertAlmostEqual(dm2.render_scale, 1.5)
+
+        for bad in ("0.5", "2.5", "abc"):
+            with self.assertRaises(OSError):
+                nn.driver_mode(self._cfg(nvidia_upscale="sgsr1", nvidia_render_scale=bad))
+        with self.assertRaises(OSError) as cm:
+            nn.driver_mode(self._cfg(nvidia_upscale="off", nvidia_render_scale="1.333"))
+        self.assertIn("requires nvidia_upscale = sgsr1", str(cm.exception))
+
+    def test_frame_gen_validation_and_announce(self):
+        for fg in ("auto", "smooth-motion", "optical-flow"):
+            dm = nn.driver_mode(self._cfg(nvidia_frame_gen=fg))
+            self.assertTrue(dm.needs_sidecar)
+            self.assertIn("frame-gen=" + fg, nn.announce(dm))
+        with self.assertRaises(OSError):
+            nn.driver_mode(self._cfg(nvidia_frame_gen="dlss"))
+
+    def test_vrs_property_and_mode_refusal(self):
+        for vrs in ("auto", "2x2", "2x1", "1x2"):
+            dm = nn.driver_mode(self._cfg(nvidia_vrs=vrs))
+            props = dict(nn.mode_properties(dm))
+            self.assertEqual(props[nn.VRS_PROPERTY], vrs)
+            self.assertEqual(props[nn.VRS_DEBUG_PROPERTY], vrs)
+            self.assertIn("vrs=" + vrs, nn.announce(dm))
+
+        dm_off = nn.driver_mode(self._cfg(nvidia_vrs="off"))
+        self.assertIsNone(dict(nn.mode_properties(dm_off))[nn.VRS_PROPERTY])
+        self.assertIsNone(dict(nn.mode_properties(dm_off))[nn.VRS_DEBUG_PROPERTY])
+
+        with self.assertRaises(OSError) as cm:
+            nn.driver_mode(self._cfg(mode="venus", nvidia_vrs="auto"))
+        self.assertIn("only available in nvidia-prolapse mode", str(cm.exception))
+
+        with self.assertRaises(OSError) as cm:
+            nn.driver_mode({"nvidia_driver_mode": "glibc-shim", "nvidia_vrs": "2x2"})
+        self.assertIn("only available in nvidia-prolapse mode", str(cm.exception))
+
+        # check_base_prop catches a stale waydroid_base.prop missing or carrying an old VRS value
+        bp = os.path.join(self.top, "waydroid_base.prop")
+        base_lines = [f"{k}={v}" for k, v in nn.mode_properties(dm_off) if v is not None]
+        touch(bp, ("\n".join(base_lines) + "\n").encode())
+        nn.check_base_prop(bp, dm_off)
+        dm_auto = nn.driver_mode(self._cfg(nvidia_vrs="auto"))
+        with self.assertRaises(OSError) as cm:
+            nn.check_base_prop(bp, dm_auto)
+        self.assertIn("persist.waydroid.nvk_force_vrs=auto", str(cm.exception))
+
+    def test_resolve_frame_gen_matrix(self):
+        self.assertEqual(nn.resolve_frame_gen("off"), "off")
+
+        rtx5090 = self._fake_proc_gpus("NVIDIA GeForce RTX 5090")
+        both_libs = self._fake_ld_cache("libnvidia-present.so", "libnvidia-opticalflow.so.1")
+        of_only = self._fake_ld_cache("libnvidia-opticalflow.so.1")
+        layers = self._fake_layer_dir(True)
+        no_layers = self._fake_layer_dir(False)
+
+        self.assertEqual(nn.resolve_frame_gen("auto", rtx5090, both_libs, layers), "smooth-motion")
+        self.assertEqual(nn.resolve_frame_gen("smooth-motion", rtx5090, both_libs, layers), "smooth-motion")
+        self.assertEqual(nn.resolve_frame_gen("optical-flow", rtx5090, both_libs, layers), "optical-flow")
+        # Ada/Blackwell missing Smooth Motion layer falls through cleanly in auto to optical-flow
+        self.assertEqual(nn.resolve_frame_gen("auto", rtx5090, of_only, no_layers), "optical-flow")
+        with self.assertRaises(OSError) as cm:
+            nn.resolve_frame_gen("smooth-motion", rtx5090, of_only, no_layers)
+        self.assertIn("VK_LAYER_NV_present", str(cm.exception))
+
+        # RTX 3080 (Ampere): auto -> optical-flow, smooth-motion refused
+        rtx3080 = self._fake_proc_gpus("NVIDIA GeForce RTX 3080")
+        self.assertEqual(nn.resolve_frame_gen("auto", rtx3080, both_libs, layers), "optical-flow")
+        with self.assertRaises(OSError) as cm:
+            nn.resolve_frame_gen("smooth-motion", rtx3080, both_libs, layers)
+        self.assertIn("RTX 40/50", str(cm.exception))
+
+        # GTX 1080 Ti (Pascal): auto refuses loudly, never falls back silently
+        gtx1080 = self._fake_proc_gpus("NVIDIA GeForce GTX 1080 Ti")
+        with self.assertRaises(OSError) as cm:
+            nn.resolve_frame_gen("auto", gtx1080, both_libs, layers)
+        self.assertIn("GTX 1080 Ti", str(cm.exception))
+        self.assertIn("--frame-gen off", str(cm.exception))
+
+    def test_sidecar_command_and_lifecycle(self):
+        dm = nn.driver_mode(self._cfg(nvidia_frame_gen="auto", nvidia_upscale="sgsr1", nvidia_render_scale="1.333"))
+        cmd_sm = nn.sidecar_command(dm, "/usr/lib/waydroid-nvidia/nvpresent-sidecar", resolved_fg="smooth-motion")
+        self.assertEqual(cmd_sm, [
+            "/usr/lib/waydroid-nvidia/nvpresent-sidecar",
+            "--socket", "waydroid-nvpresent",
+            "--upscale", "sgsr1",
+            "--scale", "1.3330",
+            "--fg", "smooth-motion",
+            "--present-mode", "fifo",
+        ])
+        cmd_of = nn.sidecar_command(dm, "/bin/sidecar", resolved_fg="optical-flow")
+        self.assertIn("mailbox", cmd_of)
+        self.assertIn("optical-flow", cmd_of)
+
+        # Spawn a mock executable sidecar that creates the socket, records WAYLAND_DISPLAY, and exits on SIGTERM
+        seen_file = os.path.join(self.top, "seen.txt")
+        fake_bin = os.path.join(self.top, "fake-sidecar")
+        with open(fake_bin, "w") as f:
+            f.write(
+                "#!/usr/bin/env python3\n"
+                "import os, signal, socket, sys, time\n"
+                "sock_name = sys.argv[sys.argv.index('--socket') + 1]\n"
+                "path = os.path.join(os.environ['XDG_RUNTIME_DIR'], sock_name)\n"
+                f"open({seen_file!r}, 'w').write(os.environ.get('WAYLAND_DISPLAY', ''))\n"
+                "s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+                "s.bind(path)\n"
+                "s.listen(1)\n"
+                "stop = False\n"
+                "def _h(sig, frm):\n"
+                "    nonlocal_stop[0] = True\n"
+                "nonlocal_stop = [False]\n"
+                "signal.signal(signal.SIGTERM, _h)\n"
+                "while not nonlocal_stop[0]:\n"
+                "    time.sleep(0.02)\n"
+                "s.close()\n"
+                "os.unlink(path)\n"
+            )
+        os.chmod(fake_bin, 0o755)
+        rtx5090 = self._fake_proc_gpus("NVIDIA GeForce RTX 5090")
+        libs = self._fake_ld_cache("libnvidia-present.so")
+        layers = self._fake_layer_dir(True)
+        rt_dir = os.path.join(self.top, "xdg")
+        os.makedirs(rt_dir, exist_ok=True)
+
+        sp = nn.SidecarProcess.start(dm, rt_dir, "wayland-1", binary=fake_bin,
+                                     proc_gpus=rtx5090, ld_cache=libs, layer_dirs=layers)
+        try:
+            self.assertEqual(sp.resolved_fg, "smooth-motion")
+            self.assertTrue(os.path.exists(sp.socket_path))
+            self.assertEqual(open(seen_file).read(), "wayland-1")
+            # A second concurrent start on the live socket fails loudly
+            with self.assertRaises(OSError) as cm:
+                nn.SidecarProcess.start(dm, rt_dir, "wayland-1", binary=fake_bin,
+                                        proc_gpus=rtx5090, ld_cache=libs, layer_dirs=layers)
+            self.assertIn("already accepting connections", str(cm.exception))
+        finally:
+            sp.stop()
+        self.assertIsNotNone(sp.proc.poll())
+        self.assertFalse(os.path.exists(sp.socket_path))
+
+    def test_session_manager_patch_wires_sidecar_lifecycle(self):
+        patch_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                  "0001-lxc-nvidia-native-mounts.patch")
+        text = open(patch_path).read()
+        self.assertIn("nvidia_native.SidecarProcess.start", text)
+        self.assertIn('session["wayland_display"] = sidecar.socket_name', text)
+        self.assertIn("atexit.register(sidecar.stop)", text)
+        self.assertIn("sidecar.stop()", text)
 
 
 if __name__ == "__main__":

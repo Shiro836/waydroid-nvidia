@@ -140,6 +140,28 @@ jobs:
           path: stage/*
           if-no-files-found: error
 
+  nvpresent-sidecar:
+    name: host presentation sidecar (SGSR 1 + frame gen)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Host deps
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq pkg-config libwayland-dev wayland-protocols libvulkan-dev glslc
+      - name: Build nvpresent-sidecar
+        run: ./build/nvpresent-sidecar/build.sh
+      - name: Stage artifact
+        run: |
+          mkdir -p stage
+          cp -L src/nvpresent-sidecar/target/release/nvpresent-sidecar stage/
+          chmod 0755 stage/nvpresent-sidecar
+      - uses: actions/upload-artifact@v4
+        with:
+          name: host-nvpresent-sidecar
+          path: stage/nvpresent-sidecar
+          if-no-files-found: error
+
   gralloc:
     name: guest gralloc backend (minigbm vtest wrapper)
     runs-on: ubuntu-latest
@@ -437,8 +459,8 @@ jobs:
   release:
     name: release (tarballs + SHA256SUMS + provenance)
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [mesa, virglrenderer, gralloc, hwcomposer, angle, surfaceflinger, native, vendor-image, waydroid-patch-check,
-            selinux-policy]
+    needs: [mesa, virglrenderer, nvpresent-sidecar, gralloc, hwcomposer, angle, surfaceflinger, native, vendor-image,
+            waydroid-patch-check, selinux-policy]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -468,9 +490,10 @@ jobs:
             fi
           }
           mkdir -p out
-          # host side: venus vtest server + render server + private lib
+          # host side: venus vtest server + render server + private lib + nvpresent-sidecar
           mkdir -p host && cp artifacts/host-venus-server/* host/
-          chmod 0755 host/virgl_test_server host/virgl_render_server host/libvirglrenderer.so.1
+          cp artifacts/host-nvpresent-sidecar/nvpresent-sidecar host/
+          chmod 0755 host/virgl_test_server host/virgl_render_server host/libvirglrenderer.so.1 host/nvpresent-sidecar
           tar --zstd -C host -cf "out/waydroid-nvidia-host-x86_64-${TAG}.tar.zst" .
           # guest app-side drivers are dual ABI; system services remain x86_64.
           mkdir -p guest

@@ -1,0 +1,32 @@
+#version 450
+// Alpha-over composites an uploaded wl_shm overlay/cursor subsurface onto the upscaled frame.
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(set = 0, binding = 0) uniform sampler2D overlay_tex;
+layout(set = 0, binding = 1, rgba8) uniform image2D dst_img;
+
+layout(push_constant) uniform Push {
+    int dst_x;
+    int dst_y;
+    uint dst_w;
+    uint dst_h;
+    uint canvas_w;
+    uint canvas_h;
+} pc;
+
+void main() {
+    uvec2 local_p = gl_GlobalInvocationID.xy;
+    if (local_p.x >= pc.dst_w || local_p.y >= pc.dst_h) return;
+
+    ivec2 p = ivec2(pc.dst_x + int(local_p.x), pc.dst_y + int(local_p.y));
+    if (p.x < 0 || p.y < 0 || p.x >= int(pc.canvas_w) || p.y >= int(pc.canvas_h)) return;
+
+    vec2 uv = (vec2(local_p) + 0.5) / vec2(float(pc.dst_w), float(pc.dst_h));
+    vec4 src = textureLod(overlay_tex, uv, 0.0);
+    if (src.a <= 0.001) return;
+
+    vec4 dst = imageLoad(dst_img, p);
+    // Standard premultiplied Wayland alpha-over: out = src + dst * (1 - src.a)
+    vec3 out_rgb = clamp(src.rgb + dst.rgb * (1.0 - src.a), 0.0, 1.0);
+    imageStore(dst_img, p, vec4(out_rgb, 1.0));
+}
