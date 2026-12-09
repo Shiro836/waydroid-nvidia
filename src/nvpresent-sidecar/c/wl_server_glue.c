@@ -19,7 +19,6 @@
 #include "presentation-time-server-protocol.h"
 #include "viewporter-server-protocol.h"
 #include "linux-explicit-synchronization-unstable-v1-server-protocol.h"
-#include "linux-drm-syncobj-v1-server-protocol.h"
 
 #define DRM_FORMAT_XRGB8888 0x34325258u
 #define DRM_FORMAT_ARGB8888 0x34325241u

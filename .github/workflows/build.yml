@@ -148,7 +148,7 @@ jobs:
       - name: Host deps
         run: |
           sudo apt-get update -q
-          sudo apt-get install -yq pkg-config libwayland-dev wayland-protocols libvulkan-dev glslc
+          sudo apt-get install -yq pkg-config gcc libwayland-dev libwayland-bin wayland-protocols libvulkan-dev glslang-tools
       - name: Build nvpresent-sidecar
         run: ./build/nvpresent-sidecar/build.sh
       - name: Stage artifact

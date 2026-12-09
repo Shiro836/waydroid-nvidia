@@ -43,15 +43,38 @@ fn gen_protocol(xml: &str, name: &str, mode: &str, out_dir: &Path) -> PathBuf {
 fn compile_shader(src: &str, out_name: &str, out_dir: &Path) {
     println!("cargo:rerun-if-changed={src}");
     let out = out_dir.join(out_name);
-    run_cmd(
-        Command::new("glslc")
-            .arg("-O")
-            .arg("-fshader-stage=compute")
-            .arg(src)
-            .arg("-o")
-            .arg(&out),
-        &format!("glslc {src}"),
-    );
+    if Command::new("glslc").arg("--version").output().is_ok() {
+        run_cmd(
+            Command::new("glslc")
+                .arg("-O")
+                .arg("-fshader-stage=compute")
+                .arg(src)
+                .arg("-o")
+                .arg(&out),
+            &format!("glslc {src}"),
+        );
+    } else {
+        run_cmd(
+            Command::new("glslangValidator")
+                .arg("-V")
+                .arg("-S")
+                .arg("comp")
+                .arg(src)
+                .arg("-o")
+                .arg(&out),
+            &format!("glslangValidator {src}"),
+        );
+    }
+}
+
+fn pick_protocol(proto_root: &str, candidates: &[&str]) -> String {
+    for rel in candidates {
+        let p = format!("{proto_root}/{rel}");
+        if Path::new(&p).is_file() {
+            return p;
+        }
+    }
+    panic!("wayland-protocols XML not found under {proto_root}: {candidates:?}");
 }
 
 fn main() {
@@ -60,9 +83,14 @@ fn main() {
 
     let xdg_xml = format!("{proto_root}/stable/xdg-shell/xdg-shell.xml");
     let pres_xml = format!("{proto_root}/stable/presentation-time/presentation-time.xml");
-    let dmabuf_xml = format!("{proto_root}/stable/linux-dmabuf/linux-dmabuf-v1.xml");
+    let dmabuf_xml = pick_protocol(
+        proto_root,
+        &[
+            "stable/linux-dmabuf/linux-dmabuf-v1.xml",
+            "unstable/linux-dmabuf/linux-dmabuf-unstable-v1.xml",
+        ],
+    );
     let viewporter_xml = format!("{proto_root}/stable/viewporter/viewporter.xml");
-    let syncobj_xml = format!("{proto_root}/staging/linux-drm-syncobj/linux-drm-syncobj-v1.xml");
     let explicit_sync_xml = format!(
         "{proto_root}/unstable/linux-explicit-synchronization/linux-explicit-synchronization-unstable-v1.xml"
     );
@@ -84,7 +112,6 @@ fn main() {
     let _ = gen_protocol(&pres_xml, "presentation-time", "server", &out_dir);
     let _ = gen_protocol(&dmabuf_xml, "linux-dmabuf-v1", "server", &out_dir);
     c_sources.push(gen_protocol(&viewporter_xml, "viewporter", "server", &out_dir));
-    c_sources.push(gen_protocol(&syncobj_xml, "linux-drm-syncobj-v1", "server", &out_dir));
     let _ = gen_protocol(
         &explicit_sync_xml,
         "linux-explicit-synchronization-unstable-v1",
