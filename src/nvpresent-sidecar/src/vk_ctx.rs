@@ -1196,6 +1196,81 @@ impl VkContext {
             );
         }
     }
+
+    /// Copy when formats match; otherwise 1:1 nearest blit so hardware converts R<->B channel order.
+    pub fn cmd_copy_or_blit_2d(
+        cb: VkCommandBuffer,
+        src_img: VkImage,
+        src_fmt: VkFormat,
+        dst_img: VkImage,
+        dst_fmt: VkFormat,
+        width: u32,
+        height: u32,
+    ) {
+        let sub = VkImageSubresourceLayers {
+            aspectMask: VK_IMAGE_ASPECT_COLOR_BIT,
+            mipLevel: 0,
+            baseArrayLayer: 0,
+            layerCount: 1,
+        };
+        if src_fmt == dst_fmt {
+            let copy = VkImageCopy {
+                srcSubresource: sub,
+                srcOffset: VkOffset3D::default(),
+                dstSubresource: sub,
+                dstOffset: VkOffset3D::default(),
+                extent: VkExtent3D {
+                    width,
+                    height,
+                    depth: 1,
+                },
+            };
+            unsafe {
+                vkCmdCopyImage(
+                    cb,
+                    src_img,
+                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    dst_img,
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    1,
+                    &copy,
+                );
+            }
+        } else {
+            let blit = VkImageBlit {
+                srcSubresource: sub,
+                srcOffsets: [
+                    VkOffset3D::default(),
+                    VkOffset3D {
+                        x: width as i32,
+                        y: height as i32,
+                        z: 1,
+                    },
+                ],
+                dstSubresource: sub,
+                dstOffsets: [
+                    VkOffset3D::default(),
+                    VkOffset3D {
+                        x: width as i32,
+                        y: height as i32,
+                        z: 1,
+                    },
+                ],
+            };
+            unsafe {
+                vkCmdBlitImage(
+                    cb,
+                    src_img,
+                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    dst_img,
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    1,
+                    &blit,
+                    VK_FILTER_NEAREST,
+                );
+            }
+        }
+    }
 }
 
 impl Drop for VkContext {

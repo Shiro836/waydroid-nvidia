@@ -400,35 +400,14 @@ fn present_image_to_swapchain(
             0,
             VK_ACCESS_TRANSFER_WRITE_BIT,
         );
-        let copy = VkImageCopy {
-            srcSubresource: VkImageSubresourceLayers {
-                aspectMask: VK_IMAGE_ASPECT_COLOR_BIT,
-                mipLevel: 0,
-                baseArrayLayer: 0,
-                layerCount: 1,
-            },
-            srcOffset: VkOffset3D::default(),
-            dstSubresource: VkImageSubresourceLayers {
-                aspectMask: VK_IMAGE_ASPECT_COLOR_BIT,
-                mipLevel: 0,
-                baseArrayLayer: 0,
-                layerCount: 1,
-            },
-            dstOffset: VkOffset3D::default(),
-            extent: VkExtent3D {
-                width: sc.extent.width,
-                height: sc.extent.height,
-                depth: 1,
-            },
-        };
-        vkCmdCopyImage(
+        VkContext::cmd_copy_or_blit_2d(
             cb,
             src_img,
-            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            VK_FORMAT_R8G8B8A8_UNORM,
             sw_img,
-            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-            1,
-            &copy,
+            sc.format,
+            sc.extent.width,
+            sc.extent.height,
         );
         VkContext::cmd_image_barrier(
             cb,
@@ -1360,35 +1339,14 @@ fn main() {
                         VK_ACCESS_MEMORY_READ_BIT,
                         VK_ACCESS_TRANSFER_WRITE_BIT,
                     );
-                    let cp = VkImageCopy {
-                        srcSubresource: VkImageSubresourceLayers {
-                            aspectMask: VK_IMAGE_ASPECT_COLOR_BIT,
-                            mipLevel: 0,
-                            baseArrayLayer: 0,
-                            layerCount: 1,
-                        },
-                        srcOffset: VkOffset3D::default(),
-                        dstSubresource: VkImageSubresourceLayers {
-                            aspectMask: VK_IMAGE_ASPECT_COLOR_BIT,
-                            mipLevel: 0,
-                            baseArrayLayer: 0,
-                            layerCount: 1,
-                        },
-                        dstOffset: VkOffset3D::default(),
-                        extent: VkExtent3D {
-                            width: sc.extent.width,
-                            height: sc.extent.height,
-                            depth: 1,
-                        },
-                    };
-                    vkCmdCopyImage(
+                    VkContext::cmd_copy_or_blit_2d(
                         scale_cb,
                         up_img,
-                        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                        VK_FORMAT_R8G8B8A8_UNORM,
                         hist_dst,
-                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                        1,
-                        &cp,
+                        VK_FORMAT_B8G8R8A8_UNORM,
+                        sc.extent.width,
+                        sc.extent.height,
                     );
                     VkContext::cmd_image_barrier(
                         scale_cb,

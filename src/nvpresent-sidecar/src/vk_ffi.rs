@@ -750,6 +750,15 @@ pub struct VkImageCopy {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct VkImageBlit {
+    pub srcSubresource: VkImageSubresourceLayers,
+    pub srcOffsets: [VkOffset3D; 2],
+    pub dstSubresource: VkImageSubresourceLayers,
+    pub dstOffsets: [VkOffset3D; 2],
+}
+
+#[repr(C)]
 pub struct VkImageViewCreateInfo {
     pub sType: VkStructureType,
     pub pNext: *const c_void,
@@ -1421,6 +1430,16 @@ extern "C" {
         dstImageLayout: VkImageLayout,
         regionCount: u32,
         pRegions: *const VkImageCopy,
+    );
+    pub fn vkCmdBlitImage(
+        commandBuffer: VkCommandBuffer,
+        srcImage: VkImage,
+        srcImageLayout: VkImageLayout,
+        dstImage: VkImage,
+        dstImageLayout: VkImageLayout,
+        regionCount: u32,
+        pRegions: *const VkImageBlit,
+        filter: VkFilter,
     );
 
     pub fn vkCreateSemaphore(
