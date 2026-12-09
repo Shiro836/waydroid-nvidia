@@ -706,30 +706,29 @@ class MediaManifestTest(SourceRootFixture):
 
 
 class MediaBasePropertiesTest(SourceRootFixture):
-    """waydroid_base.prop gets the Codec2 listing only from a root that stages the decoder."""
+    """waydroid_base.prop enables Codec2 at AOSP ranks for every native root."""
 
     def props(self):
         return dict(nn.base_properties(str(self.root)))
 
-    def test_media_root_lists_codec2_with_omx_software_first(self):
+    def test_media_root_ranks_c2_ahead_of_omx_software(self):
         self.build()
         props = self.props()
         self.assertEqual(props['debug.stagefright.ccodec'], '4')
-        # c2.nvprolapse 0x10 < OMX.google.* < c2.android.* (audio 8, other 0x200)
-        self.assertLess(int(props['debug.stagefright.omx_default_rank.sw-audio']), 8)
-        self.assertGreater(int(props['debug.stagefright.omx_default_rank.sw-other']), 0x10)
-        self.assertLess(int(props['debug.stagefright.omx_default_rank.sw-other']), 0x200)
+        # c2.nvprolapse (0x10) < c2.android.* (audio 8, other 0x200) < OMX.google.* (audio 0x10, other 0x210)
+        self.assertGreater(int(props['debug.stagefright.omx_default_rank.sw-audio']), 8)
+        self.assertGreater(int(props['debug.stagefright.omx_default_rank.sw-other']), 0x200)
 
-    def test_root_without_media_keeps_waydroid_default(self):
+    def test_root_without_media_still_enables_codec2(self):
         self.build(media={'enabled': False, 'reason': 'no NVDEC on this GPU'})
-        self.assertEqual(self.props(), {})
+        self.assertEqual(self.props()['debug.stagefright.ccodec'], '4')
         self.build(media=None, fmt=2)
-        self.assertEqual(self.props(), {})
+        self.assertEqual(self.props()['debug.stagefright.ccodec'], '4')
 
-    def test_blob_root_has_none(self):
+    def test_blob_root_enables_codec2(self):
         self.build()
         os.unlink(self.root / 'source-rm.json')
-        self.assertEqual(self.props(), {})
+        self.assertEqual(self.props()['debug.stagefright.ccodec'], '4')
 
     def test_invalid_manifest_is_loud(self):
         self.build(media={'enabled': False})
@@ -848,6 +847,8 @@ class StageMediaTest(SourceRootFixture):
         self.assertEqual((dest / nn.MEDIA_SERVICE).stat().st_mode & 0o777, 0o755)
         self.assertEqual((dest / 'odm/etc/build.prop').stat().st_mode & 0o777, 0o600)
         self.assertEqual((dest / 'vendor_extra/lib64/libcodec2_vndk.so').stat().st_mode & 0o777, 0o644)
+        self.assertEqual((dest / nn.MEDIASWCODEC_POLICY_REL).read_text(), nn.MEDIASWCODEC_POLICY_TEXT)
+        self.assertIn('eventfd2: 1', (dest / nn.MEDIASWCODEC_POLICY_REL).read_text())
         self.assertIn('vendor/odm', nn._source_rm_nodes(str(dest))[-1])
 
     def test_native_gl_record_lands_in_the_manifest(self):

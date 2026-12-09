@@ -43,9 +43,7 @@ PRODUCT_VENDOR_PROPERTIES += \
     ro.hardware.vulkan=nvidia \
     ro.hardware.egl=angle \
     ro.zygote.disable_gl_preload=true \
-    debug.stagefright.ccodec=4 \
-    debug.stagefright.omx_default_rank.sw-audio=4 \
-    debug.stagefright.omx_default_rank.sw-other=256
+    debug.stagefright.ccodec=4
 
 # Display resize: this image's composer HAL (vendor-image/patches/hardware/interfaces) survives a primary display
 # reconnect while frames are in flight, so hwcomposer.waydroid lets the Android display follow the window with one

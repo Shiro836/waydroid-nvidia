@@ -213,10 +213,9 @@ index b70dcf1..8a40c5a 100644
      tools.helpers.run.user(args, command, output="background")
 diff --git a/tools/helpers/nvidia_native.py b/tools/helpers/nvidia_native.py
 new file mode 100755
-index 0000000..b44f9c2
 --- /dev/null
 +++ b/tools/helpers/nvidia_native.py
-@@ -0,0 +1,2061 @@
+@@ -0,0 +1,2089 @@
 +#!/usr/bin/env python3
 +# waydroid-nvidia-prolapse: LXC mount entries and property rules for NVIDIA-native mode.
 +# SPDX-License-Identifier: GPL-3.0-or-later
@@ -742,7 +741,7 @@ index 0000000..b44f9c2
 +        props = [("ro.hardware.vulkan", "virtio"), ("ro.hardware.egl", "angle"),
 +                 ("ro.zygote.disable_gl_preload", None), ("mesa.vn.debug", "vtest"),
 +                 ("mesa.vtest.socket.name", "/dev/venus/" + os.path.basename(dm.venus_socket))]
-+        return props
++        return props + list(MEDIA_BASE_PROPERTIES)
 +    props = [("ro.hardware.vulkan", "nvidia"), ("ro.hardware.egl", dm.egl),
 +             ("ro.zygote.disable_gl_preload", "true"), ("mesa.vn.debug", None), ("mesa.vtest.socket.name", None)]
 +    if dm.vendor_image:
@@ -1427,43 +1426,71 @@ index 0000000..b44f9c2
 +    return isinstance(media, dict) and media.get("enabled") is True
 +
 +
-+# Codec2 listing for a root that stages the decoder. Upstream make_base_props() writes
-+# debug.stagefright.ccodec=0 whenever it picks the gbm/default gralloc (line present since the
-+# initial commit 1f03938, no rationale recorded; android_vendor_waydroid's sibling 0011 "Don't use
-+# YV12 color format for video decoding" keys on the same gralloc set, and its 2025 Codec2 patches
-+# 0018/0019 work around c2.android.* output on minigbm). With 0, Codec2InfoBuilder::
-+# buildMediaCodecList (frameworks/av tm-qpr3 media/codec2/sfplugin/Codec2InfoBuilder.cpp:556-596)
-+# lists no Codec2 component, so c2.nvprolapse.* is never offered. 1 and 2 drop every non-c2.android
-+# component except *.avc.* (ranked last); 3 ranks c2.android.* first (rank 1), ahead of the hardware
-+# decoders; 4 keeps component ranks: c2.nvprolapse.* 0x10 (media/c2/NvC2Component.cpp), c2.android.*
-+# audio 8 / other 0x200 (media/codec2/vndk/C2Store.cpp:1003-1009), OMX.google.* audio 0x10 / other
-+# 0x210 (media/libstagefright/OmxInfoBuilder.cpp:141-167). 4 alone would move every software
-+# default from OMX.google.* (the path Waydroid ships with ccodec=0) to c2.android.*, and OMX.google.*
-+# names resolve to the c2.android.* aliases; the two OMX default-rank properties put OMX.google.*
-+# back ahead of c2.android.* and keep both behind the hardware decoders. Measured 2026-10-14 in the
-+# guest (process-local MediaCodecList): vp9/av1/hevc/avc -> c2.nvprolapse.* first, software types
-+# (aac, mp3, mpeg4, vp8) -> OMX.google.* first as with ccodec=0, c2.android.* listed last.
++# Codec2 listing across all NVIDIA driver modes. Upstream make_base_props() writes
++# debug.stagefright.ccodec=0 whenever it picks the gbm/default gralloc, which hides every Codec2
++# component (frameworks/av media/codec2/sfplugin/Codec2InfoBuilder.cpp:556-596). Waydroid's
++# LineageOS 20 image carries Android-x86 SoftVideoEncoderOMXComponent.cpp patches (base-patches-33
++# 0008/0012) that abort omx@1.0-service in OMX_IndexParamPortDefinition on surface input
++# (OMX_COLOR_FormatAndroidOpaque) whenever ro.hardware.egl != "mesa". Every NVIDIA driver mode sets
++# ro.hardware.egl to angle, nvrm or nvnative, so surface-input video encoders (screenrecord, scrcpy)
++# must select c2.android.avc.encoder rather than OMX.google.h264.encoder.
++#
++# With debug.stagefright.ccodec=4, Codec2InfoBuilder keeps every component's declared rank:
++#   - c2.nvprolapse.* hardware decoders: 0x10 (16) (first when present)
++#   - c2.android.* software codecs:      8 (audio) / 0x200 (512, video; media/codec2/vndk/C2Store.cpp:1003-1009)
++#   - OMX.google.* software codecs:      0x10 (16, audio) / 0x210 (528, video; media/libstagefright/OmxInfoBuilder.cpp:141-146)
++# Values 1 and 2 drop non-AVC hardware decoders and rank *.avc.* last; 3 forces c2.android.* to
++# rank 1 ahead of hardware decoders. Writing AOSP's OMX software defaults (16 / 528) explicitly in
++# waydroid_base.prop (loaded last as /vendor/waydroid.prop) also overrides older vendor images whose
++# /vendor/build.prop set lower OMX ranks.
++#
 +# Runtime route switch read by the Codec2 service on every list/create (the driver's media/
-+# c2/NvC2Component.h kRouteProp): unset/on -> c2.nvprolapse.*, off -> the image's software decoders.
++# c2/NvC2Component.h kRouteProp): unset/on -> c2.nvprolapse.*, off -> Android's software decoders.
 +DECODE_ROUTE_PROPERTY = "persist.waydroid.nvidia_video_decode"
 +MEDIA_BASE_PROPERTIES = (
 +    ("debug.stagefright.ccodec", "4"),
-+    ("debug.stagefright.omx_default_rank.sw-audio", "4"),    # below c2.android.* audio (8)
-+    ("debug.stagefright.omx_default_rank.sw-other", "256"),  # 0x100: c2.nvprolapse 0x10 < it < c2.android 0x200
++    ("debug.stagefright.omx_default_rank.sw-audio", "16"),   # 0x10: AOSP default, behind c2.android.* audio (8)
++    ("debug.stagefright.omx_default_rank.sw-other", "528"),  # 0x210: AOSP default, behind c2.android.* video (0x200)
++)
++
++# media.swcodec loads /vendor_extra/etc/seccomp_policy/mediaswcodec.policy in addition to the APEX
++# and /vendor policies (Waydroid base-patches-33 frameworks/av 0003). When c2.android.* locks a
++# gralloc buffer, libgbm_mesa_wrapper initializes NVK/Rust RM or the host NVIDIA ICD inside
++# media.swcodec, requiring syscalls beyond Mesa's 4-entry vendor policy (notably eventfd2 for
++# Rust RM Waiters::new). Staged under vendor_extra for dev-root and glibc-shim; baked into
++# /vendor/etc/seccomp_policy/mediaswcodec.policy in the vendor-image build.
++MEDIASWCODEC_POLICY_REL = "vendor_extra/etc/seccomp_policy/mediaswcodec.policy"
++MEDIASWCODEC_POLICY_TEXT = (
++    "# Additional syscalls for media.swcodec when locking gralloc buffers through\n"
++    "# libgbm_mesa_wrapper (NVK/Rust RM or host NVIDIA ICD via glibc-shim).\n"
++    "eventfd2: 1\n"
++    "poll: 1\n"
++    "ppoll: 1\n"
++    "getdents64: 1\n"
++    "statx: 1\n"
++    "fcntl: 1\n"
++    "getrandom: 1\n"
++    "dup3: 1\n"
++    "rt_sigprocmask: 1\n"
++    "sched_getaffinity: 1\n"
++    "sched_setaffinity: 1\n"
++    "sched_get_priority_max: 1\n"
++    "sched_get_priority_min: 1\n"
++    "socketpair: 1\n"
 +)
 +
 +
 +def base_properties(root):
 +    """(key, value) pairs NVIDIA native mode adds to waydroid_base.prop for the deployment at `root`.
 +
-+    A source root whose manifest stages the media component gets MEDIA_BASE_PROPERTIES; any other root
-+    (blob root, format 2, media explicitly disabled) gets none, so Waydroid's ccodec=0 stays and only
-+    OMX codecs are listed. An unreadable or invalid manifest raises OSError (as lxc_nodes() does).
++    Every NVIDIA mode enables Codec2 at normal ranks (MEDIA_BASE_PROPERTIES) so c2.android.*
++    surface-input video encoders take precedence over OMX.google.* while c2.nvprolapse.* hardware
++    decoders stay first when present. A source root's manifest is validated here (raises OSError
++    when unreadable or invalid, as lxc_nodes() does).
 +    """
-+    if not os.path.exists(os.path.join(root, SOURCE_RM_MANIFEST)):
-+        return []
-+    manifest = _load_source_rm(root, SOURCE_RM_FORMATS)
-+    return list(MEDIA_BASE_PROPERTIES) if media_enabled(manifest) else []
++    if os.path.exists(os.path.join(root, SOURCE_RM_MANIFEST)):
++        _load_source_rm(root, SOURCE_RM_FORMATS)
++    return list(MEDIA_BASE_PROPERTIES)
 +
 +
 +def _debugfs(image, request):

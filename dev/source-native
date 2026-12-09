@@ -854,6 +854,11 @@ def stage(dest, rust_profile='dev', no_media=None, no_native_gl=None, nvrm_suffi
             out.chmod(source.stat().st_mode & 0o777 if rel.startswith('odm/') else 0o644)
             if sha256(out) != gated[rel]:
                 raise RuntimeError(f'{out} differs from the gated {source}')
+        swpolicy = dest / native.MEDIASWCODEC_POLICY_REL
+        swpolicy.parent.mkdir(parents=True, exist_ok=True)
+        swpolicy.write_text(native.MEDIASWCODEC_POLICY_TEXT)
+        swpolicy.chmod(0o644)
+        gated[native.MEDIASWCODEC_POLICY_REL] = sha256(swpolicy)
         for target, expected in builds.items():
             if profiles.verify_metadata(DRIVER, target, rust_profile) != expected:
                 raise RuntimeError(f'{target}: Rust build metadata changed while gating/staging; nothing stamped')
@@ -903,6 +908,11 @@ def stage_release(bundle, dest):
             out.chmod(source.stat().st_mode & 0o777 if rel.startswith('odm/') else 0o644)
             if sha256(out) != gated[rel]:
                 raise RuntimeError(f'{out} differs from the gated {source}')
+        swpolicy = dest / native.MEDIASWCODEC_POLICY_REL
+        swpolicy.parent.mkdir(parents=True, exist_ok=True)
+        swpolicy.write_text(native.MEDIASWCODEC_POLICY_TEXT)
+        swpolicy.chmod(0o644)
+        gated[native.MEDIASWCODEC_POLICY_REL] = sha256(swpolicy)
         manifest = {'format': native.SOURCE_RM_FORMAT, 'driver': 'mesa-nvk-rust-rm',
                     'mesa_commit': record['mesa_commit'], 'graphics_abis': ['x86_64', 'x86'], 'artifacts': gated,
                     'rust_profile': 'release', 'rust_builds': record['rust_builds'],

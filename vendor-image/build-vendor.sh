@@ -84,11 +84,12 @@ STAMP_RESTORE=$TREE/.ci-tree-stamp-restore.tsv   # (tree-checkout.py tells a sta
 layer_series() {   # "project<TAB>patch" per line, in apply order, for the job's layer
     case "$VENDOR_PRODUCT" in
         stock) ;;
-        prolapse) local dir proj p
-                  for dir in "$HERE"/patches/*/*/; do
-                      proj=${dir#"$HERE"/patches/}; proj=${proj%/}
-                      for p in "$dir"*.patch; do printf '%s\t%s\n' "$proj" "$p"; done
-                  done ;;
+        prolapse) local p dir proj
+                  while IFS= read -r p; do
+                      dir=${p%/*}
+                      proj=${dir#"$HERE"/patches/}
+                      printf '%s\t%s\n' "$proj" "$p"
+                  done < <(find "$HERE/patches" -type f -name '*.patch' | LC_ALL=C sort) ;;
         sf)       local p; for p in "$REPO"/patches/lineage-20/frameworks-native/*.patch; do
                       [ -e "$p" ] && printf 'frameworks/native\t%s\n' "$p"; done ;;
     esac

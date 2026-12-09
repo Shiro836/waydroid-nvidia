@@ -1,0 +1,35 @@
+From e4e381cf892ee5ff582a7fee14cc2764eb419cb3 Mon Sep 17 00:00:00 2001
+From: Shiro836 <noreply>
+Date: Wed, 9 Dec 2026 20:34:10 +0300
+Subject: [PATCH] seccomp: allow nvidia-prolapse gralloc syscalls in media
+ codecs
+
+When media.swcodec locks a gralloc buffer through libgbm_mesa_wrapper
+(for example during c2.android.avc.encoder surface capture), NVK and the
+Rust RM backend invoke eventfd2 (Waiters::new) and related fd/poll/stat
+syscalls beyond Mesa3D's four-entry vendor policy.
+---
+ configs/mediacodec.mesa.policy | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/configs/mediacodec.mesa.policy b/configs/mediacodec.mesa.policy
+index 689baf9..1748852 100644
+--- a/configs/mediacodec.mesa.policy
++++ b/configs/mediacodec.mesa.policy
+@@ -3,3 +3,13 @@ kcmp: 1
+ sched_getaffinity: 1
+ sysinfo: 1
+ mkdirat: 1
++# Required by nvidia-prolapse gralloc (NVK / Rust RM)
++eventfd2: 1
++poll: 1
++ppoll: 1
++getdents64: 1
++statx: 1
++fcntl: 1
++getrandom: 1
++dup3: 1
++rt_sigprocmask: 1
+-- 
+2.56.1
+

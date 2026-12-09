@@ -286,6 +286,12 @@ def stage(bundle, root, native_gl, tag, run_gate=True):
             if not p.exists():
                 p.parent.mkdir(parents=True, exist_ok=True)
                 p.touch(0o644)
+    swpolicy = root / native.MEDIASWCODEC_POLICY_REL
+    swpolicy.parent.mkdir(parents=True, exist_ok=True)
+    tmp_pol = swpolicy.with_name(swpolicy.name + '.tmp')
+    tmp_pol.write_text(native.MEDIASWCODEC_POLICY_TEXT)
+    tmp_pol.chmod(0o644)
+    os.replace(tmp_pol, swpolicy)
     for d in [root] + [p for p in root.rglob('*') if p.is_dir()]:
         d.chmod(0o755)
     (root / 'staged-build-info').write_text(f'package {tag or "unknown"} glibc-shim driver {v} glibc {glibc}\n')

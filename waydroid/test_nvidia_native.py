@@ -1027,23 +1027,27 @@ class DriverModeTest(unittest.TestCase):
         self.assertIn("ANGLE", line)
 
     def test_mode_properties(self):
+        media = dict(nn.MEDIA_BASE_PROPERTIES)
         for (mode, gl), core in CORE_BY_MODE.items():
             with self.subTest(mode=mode, gl=gl):
                 with mock.patch.object(nn, "base_properties", return_value=[]):
-                    self.assertEqual(dict(nn.mode_properties(nn.driver_mode(self.cfg(mode, gl)))), core)
+                    expected = dict(core, **media) if mode == "venus" else core
+                    self.assertEqual(dict(nn.mode_properties(nn.driver_mode(self.cfg(mode, gl)))), expected)
         # the guest socket follows the host socket's name inside the dev/venus bind
         with mock.patch.object(nn, "VENUS_SOCKET", "/run/x/other.sock"):
             dm = nn.driver_mode(self.cfg("venus"))
         self.assertEqual(dict(nn.mode_properties(dm))["mesa.vtest.socket.name"], "/dev/venus/other.sock")
 
-    def test_media_properties_only_from_native_roots(self):
+    def test_media_properties_in_every_mode(self):
         with mock.patch.object(nn, "base_properties", return_value=list(nn.MEDIA_BASE_PROPERTIES)) as bp:
             props = dict(nn.mode_properties(nn.driver_mode(self.cfg("nvidia-prolapse"))))
             bp.assert_called_once_with(self.rust)
             self.assertEqual(props["debug.stagefright.ccodec"], "4")
             bp.reset_mock()
-            nn.mode_properties(nn.driver_mode(self.cfg("venus")))
+            vprops = dict(nn.mode_properties(nn.driver_mode(self.cfg("venus"))))
             bp.assert_not_called()
+            self.assertEqual(vprops["debug.stagefright.ccodec"], "4")
+            self.assertGreater(int(vprops["debug.stagefright.omx_default_rank.sw-other"]), 0x200)
 
     def test_hand_set_derived_property_refused_in_every_mode(self):
         for mode in nn.MODES:
@@ -1069,7 +1073,8 @@ class DriverModeTest(unittest.TestCase):
         dm = nn.driver_mode(self.cfg("venus"))
         path = os.path.join(self._tmp.name, "waydroid_base.prop")
         good = "ro.hardware.gralloc=gbm\nro.hardware.vulkan=virtio\nro.hardware.egl=angle\nmesa.vn.debug=vtest\n" \
-               "mesa.vtest.socket.name=/dev/venus/venus.sock\n"
+               "mesa.vtest.socket.name=/dev/venus/venus.sock\ndebug.stagefright.ccodec=4\n" \
+               "debug.stagefright.omx_default_rank.sw-audio=16\ndebug.stagefright.omx_default_rank.sw-other=528\n"
         touch(path, good.encode())
         nn.check_base_prop(path, dm)
         # generated for the native mode, cfg switched to venus without upgrade -o
@@ -1345,7 +1350,8 @@ class LxcIntegrationTest(FakeHostMixin, unittest.TestCase):
                 self.assertEqual([e for e in nodes if "_angle.so" in e],
                                  [e for e in egl_entries(self.root) if "_angle.so" in e])
                 props = self.assertCoreProps("glibc-shim", gl or "off")
-                self.assertEqual(props["debug.stagefright.ccodec"], "0")     # blob root: no media
+                self.assertEqual(props["debug.stagefright.ccodec"], "4")
+                self.assertEqual(props["debug.stagefright.omx_default_rank.sw-other"], "528")
 
     def test_glibc_shim_gl_on_without_front_fails_upgrade(self):
         self.mode_cfg("glibc-shim", "on")
@@ -1393,7 +1399,8 @@ class LxcIntegrationTest(FakeHostMixin, unittest.TestCase):
                 self.assertFalse([e for e in nodes if "/usr-lib" in e or "libEGL_nvidia" in e or self.root + "/" in e])
                 self.assertIn("lxc.mount.entry = {}/vendor/lib64/egl vendor/lib64/egl none bind 0 0".format(self.rust), nodes)
                 props = self.assertCoreProps("nvidia-prolapse", "off")
-                self.assertEqual(props["debug.stagefright.ccodec"], "0")     # format 2: no media record
+                self.assertEqual(props["debug.stagefright.ccodec"], "4")
+                self.assertEqual(props["debug.stagefright.omx_default_rank.sw-other"], "528")
 
     def test_prolapse_gl_on_refused(self):
         self.mode_cfg("nvidia-prolapse", "on")
@@ -1424,7 +1431,8 @@ class LxcIntegrationTest(FakeHostMixin, unittest.TestCase):
         self.assertEqual(nodes[-len(venus):], venus)
         self.assertFalse([e for e in nodes if self.root in e or self.rust in e or "vendor_extra" in e])
         props = self.assertCoreProps("venus", "off")
-        self.assertEqual(props["debug.stagefright.ccodec"], "0")
+        self.assertEqual(props["debug.stagefright.ccodec"], "4")
+        self.assertEqual(props["debug.stagefright.omx_default_rank.sw-other"], "528")
 
     def test_venus_pre_layout_2_compat_kept(self):
         # the baseline's compatibility mounts for installs before the dual-ABI guest layout

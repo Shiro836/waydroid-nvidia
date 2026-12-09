@@ -162,6 +162,7 @@ def test_stage_writes_the_tree_and_points_the_link(host):
             assert p.is_file() and p.stat().st_size == 0
         assert (lib / 'hw/vulkan.nvidia.so').read_bytes() == ELF[64 if sub == 'lib64' else 32]
     assert not stale.exists()
+    assert (root / nn.MEDIASWCODEC_POLICY_REL).read_text() == nn.MEDIASWCODEC_POLICY_TEXT
     assert os.readlink(host / 'nvidia-glibc-shim') == str(root)
     assert 'package v0.2.0-rc12 glibc-shim driver ' + V in (root / 'staged-build-info').read_text()
     # what the container binds: the host's own files over the placeholders

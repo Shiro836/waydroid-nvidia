@@ -68,8 +68,8 @@ p.update({
     "ro.hardware.egl": egl,
     "ro.zygote.disable_gl_preload": "true",
     "debug.stagefright.ccodec": "4",
-    "debug.stagefright.omx_default_rank.sw-audio": "4",
-    "debug.stagefright.omx_default_rank.sw-other": "256",
+    "debug.stagefright.omx_default_rank.sw-audio": "16",
+    "debug.stagefright.omx_default_rank.sw-other": "528",
 })
 with open(dst, "w") as f:
     c.write(f)
