@@ -140,6 +140,12 @@ else
 	fi
 	_start_12to11
 
+	if [ "$1" = waydroid-nvidia-setup ] && is_cmd waydroid-nvidia-setup; then
+		shift
+		_sudo_waydroid waydroid-nvidia-setup "$@"
+		exit $?
+	fi
+
 	if [ -z "$1" ]; then
 		if [ ! -d /var/lib/waydroid/images ]; then
 			if ! notify -dq "$(cat <<-EOF2
