@@ -97,8 +97,42 @@ _wait_for() {
 	done
 }
 
+# SELinux in enforcing mode (Fedora) denies the Android service managers
+# the binder 'set_context_mgr' permission, Waydroid never finishes booting
+_disable_selinux_waydroid() {
+	if [ ! -r /sys/fs/selinux/enforce ]; then
+		return 0
+	fi
+	_selinux_enforce=""
+	# read returns 1 when the file has no trailing newline, the value is still set
+	read -r _selinux_enforce < /sys/fs/selinux/enforce || :
+	if [ "$_selinux_enforce" != 1 ]; then
+		return 0
+	fi
+
+	if ! notify -dq "$(cat <<-EOF2
+	SELinux is in enforcing mode on this system.
+
+	It blocks the Android services inside the Waydroid container and Waydroid
+	fails to start with "Service Manager never appeared".
+
+	Set SELinux to permissive mode now? This lowers the security of your whole
+	system and lasts until the next reboot. To make it permanent, set SELINUX=permissive
+	in /etc/selinux/config.
+	EOF2
+	)"; then
+		err_msg "SELinux is enforcing, Waydroid will likely fail to start!"
+		return 0
+	fi
+
+	if ! _sudo_waydroid /bin/sh -c 'PATH=$PATH:/usr/sbin:/sbin setenforce 0'; then
+		err_msg "Failed to set SELinux to permissive, Waydroid will likely fail to start!"
+	fi
+}
+
 _start_waydroid() {
 	if ! _is_container_service_running; then
+		_disable_selinux_waydroid
 		_sudo_waydroid "$APPDIR"/bin/python3 "$APPDIR"/bin/waydroid container start &
 		if ! _wait_for 30 _is_container_service_running; then
 			notify -de "$(cat <<-EOF2
