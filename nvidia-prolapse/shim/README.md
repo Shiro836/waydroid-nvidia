@@ -3,7 +3,7 @@
 Lets NVIDIA's unmodified, glibc-linked Vulkan ICD closure (`libEGL_nvidia.so.0`,
 `libnvidia-glsi`, `-eglcore`, `-glvkspirv`, and `-gpucomp` from driver 550 on) load
 in a bionic (Android 13, x86_64 and x86) process, for every driver branch from 535 to
-615. It builds six small "front" libraries that carry
+620. It builds six small "front" libraries that carry
 the glibc SONAMEs (`libc.so.6`, `libm.so.6`, `libpthread.so.0`, `librt.so.1`,
 `libdl.so.2`, `ld-linux-x86-64.so.2`) and export every imported name
 unversioned, plus one core library (`libnvglibc.so`) that holds the translators.
