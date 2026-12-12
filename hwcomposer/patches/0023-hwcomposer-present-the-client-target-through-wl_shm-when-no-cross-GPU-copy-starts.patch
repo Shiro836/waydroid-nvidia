@@ -1,0 +1,379 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Noocktall Klown S." <nklowns@gmail.com>
+Date: Sat, 12 Dec 2026 15:00:14 -0300
+Subject: [PATCH] hwcomposer: present the client target through a pooled wl_shm
+ fallback when no cross-GPU copy can start
+
+What: when a compositor on another GPU is selected (present_path cross_gpu)
+and prime_create_buffer() returns nullptr (the copier cannot start), the
+client target is no longer dropped. A lightweight wrapper
+(create_client_target_shm_buffer(), marked client_target_shm) borrows a
+release-tracked slot from a shared multi-buffer wl_shm pool (up to 3 slots,
+mirroring prime-copy.cpp's target pool). Every frame, after the acquire
+fence, its pixels are read back synchronously through the guest EGL thread
+(update_client_target_shm() -> egl_render_to_pixels()). If the read-back
+fails, the slot is released and the frame is dropped instead of attaching
+uninitialized pixels.
+
+Why: get_copier() requires VK_KHR_external_memory_fd and
+VK_EXT_external_memory_dma_buf on the NVIDIA device. Android's venus Mesa
+exposes neither (vn_physical_device.c, #else of VK_USE_PLATFORM_ANDROID_KHR),
+so the copier fails once (static flag) and every client target was dropped
+("not shown"): a black window whenever the host compositor is not on NVIDIA.
+The EGL read-back needs no guest dma-buf import and reuses the existing
+snapshot/cursor read-back path (patches 0019/0021).
+
+Details:
+- The shared wl_shm pool tracks wl_buffer.release events via
+  wl_buffer_listener and grows up to 3 slots (front, back, in-flight),
+  waiting up to 100 ms before reusing the oldest slot (same policy as
+  prime-copy.cpp). This prevents overwriting a buffer the compositor is
+  still scanning out (tearing) and avoids per-handle memfd duplication.
+- Geometry or format changes (display resize) destroy and recreate the
+  pool cleanly; opaque client targets upgrade ARGB8888 to XRGB8888.
+- buffer::~buffer() leaves pool-owned wl_buffer/shm_data intact when
+  client_target_shm is set, matching the prime=true ownership model.
+- The read-back runs after the acquire fence in
+  apply_hwc_layer_to_surface_context(), never in get_wl_buffer().
+- Zero impact on nvidia-prolapse / NVK: prime_create_buffer() succeeds as
+  before and the fallback is never entered.
+
+Source: ours (no upstream code). Reuses egl_render_to_pixels() (patches
+0019/0021) and follows prime-copy.cpp's target pool idiom (patch 0014).
+Licence: Apache-2.0 (android_hardware_waydroid), as the patches it touches.
+---
+ hwcomposer/gralloc_handler.cpp | 205 ++++++++++++++++++++++++++++++++-
+ hwcomposer/gralloc_handler.h   |   5 +
+ hwcomposer/hwcomposer.cpp      |  28 ++++-
+ hwcomposer/wayland-hwc.cpp     |   2 +
+ hwcomposer/wayland-hwc.h       |   4 +
+ 5 files changed, 239 insertions(+), 5 deletions(-)
+
+diff --git a/hwcomposer/gralloc_handler.cpp b/hwcomposer/gralloc_handler.cpp
+index 2890ad6..b989820 100644
+--- a/hwcomposer/gralloc_handler.cpp
++++ b/hwcomposer/gralloc_handler.cpp
+@@ -26,8 +26,12 @@
+ #include "gralloc_handler.h"
+ 
+ #include <algorithm>
++#include <chrono>
++#include <condition_variable>
+ #include <cstdint>
++#include <deque>
+ #include <memory>
++#include <mutex>
+ 
+ #include <linux/memfd.h>
+ #include <sys/stat.h>
+@@ -580,4 +584,203 @@ gralloc_handler::gralloc_handler(display *display)
+     : get_buffer_metadata_impl(select_get_buffer_metadata_impl(display->gtype))
+     , create_buffer_impl(select_create_buffer_impl(display, display->gtype))
+     , update_shm_buffer_impl(select_update_shm_buffer_impl(display->gtype))
+-    , displayable_buffer_impl(select_displayable_buffer_impl(display, display->gtype)) { }
+\ No newline at end of file
++    , displayable_buffer_impl(select_displayable_buffer_impl(display, display->gtype)) { }
++
++namespace {
++    struct shm_target_pool;
++    struct shm_slot {
++        shm_target_pool *owner = nullptr;
++        struct wl_buffer *wl_buffer = nullptr;
++        void *shm_data = nullptr;
++        int size = 0;
++        bool busy = false;
++        uint64_t last_used = 0;
++    };
++    struct shm_target_pool {
++        std::mutex mutex;
++        std::condition_variable released;
++        std::deque<shm_slot> slots;   /* deque: stable element addresses for wl_buffer_listener */
++        struct wl_shm *shm = nullptr;
++        uint32_t width = 0;
++        uint32_t height = 0;
++        uint32_t shm_format = 0;
++        uint64_t frame = 0;
++        bool logged_first = false;
++    };
++
++    shm_target_pool &client_target_shm_pool() {
++        static shm_target_pool pool;
++        return pool;
++    }
++
++    void shm_slot_release(void *data, struct wl_buffer *) {
++        auto *slot = static_cast<shm_slot *>(data);
++        std::lock_guard<std::mutex> lock(slot->owner->mutex);
++        slot->busy = false;
++        slot->owner->released.notify_all();
++    }
++
++    const wl_buffer_listener shm_slot_listener { shm_slot_release };
++
++    void destroy_shm_slots(shm_target_pool &pool) {
++        std::lock_guard<std::mutex> lock(pool.mutex);
++        for (auto &slot : pool.slots) {
++            if (slot.wl_buffer)
++                wl_buffer_destroy(slot.wl_buffer);
++            if (slot.shm_data && slot.shm_data != MAP_FAILED)
++                munmap(slot.shm_data, slot.size);
++        }
++        pool.slots.clear();
++        pool.logged_first = false;
++    }
++
++    bool make_shm_slot(display *display, shm_target_pool &pool) {
++        const uint64_t stride64 = (uint64_t)pool.width * 4u;
++        const uint64_t size64 = stride64 * pool.height;
++        if (pool.width == 0 || pool.height == 0 || size64 > (uint64_t)INT32_MAX) {
++            ALOGE("client target wl_shm: invalid geometry %ux%u", pool.width, pool.height);
++            return false;
++        }
++        const int shm_stride = (int)stride64;
++        const int size = (int)size64;
++        int fd = syscall(SYS_memfd_create, "waydroid-ct-shm", MFD_ALLOW_SEALING);
++        if (fd < 0) {
++            ALOGE("client target wl_shm: memfd_create failed (%s)", strerror(errno));
++            return false;
++        }
++        if (ftruncate(fd, size) < 0) {
++            ALOGE("client target wl_shm: ftruncate(%d) failed (%s)", size, strerror(errno));
++            close(fd);
++            return false;
++        }
++        void *data = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++        if (data == MAP_FAILED) {
++            ALOGE("client target wl_shm: mmap(%d) failed (%s)", size, strerror(errno));
++            close(fd);
++            return false;
++        }
++        struct wl_shm_pool *wl_pool = wl_shm_create_pool(display->shm, fd, size);
++        struct wl_buffer *wl_buf = wl_pool
++            ? wl_shm_pool_create_buffer(wl_pool, 0, pool.width, pool.height, shm_stride, pool.shm_format)
++            : nullptr;
++        if (wl_pool)
++            wl_shm_pool_destroy(wl_pool);
++        close(fd);
++        if (!wl_buf) {
++            ALOGE("client target wl_shm: wl_shm_pool_create_buffer failed");
++            munmap(data, size);
++            return false;
++        }
++        shm_slot slot;
++        slot.owner = &pool;
++        slot.wl_buffer = wl_buf;
++        slot.shm_data = data;
++        slot.size = size;
++        pool.slots.push_back(slot);
++        shm_slot &placed = pool.slots.back();
++        wl_buffer_add_listener(placed.wl_buffer, &shm_slot_listener, &placed);
++        ALOGI("client target wl_shm: pool slot %zu: %ux%u shm_format 0x%x, %d bytes",
++              pool.slots.size(), pool.width, pool.height, pool.shm_format, size);
++        return true;
++    }
++}
++
++std::unique_ptr<buffer> create_client_target_shm_buffer(display *display, const buffer_metadata& metadata, buffer_handle_t handle) {
++    if (!display || !display->shm) {
++        ALOGE("client target wl_shm: no wl_shm global");
++        return nullptr;
++    }
++    if (ConvertHalFormatToShm(metadata.format) == (uint32_t)-EINVAL) {
++        ALOGE("client target format %u has no wl_shm equivalent; not shown", metadata.format);
++        return nullptr;
++    }
++    std::unique_ptr<buffer> buf { new buffer() };
++    buf->metadata = metadata;
++    buf->handle = handle;
++    buf->isShm = true;
++    buf->client_target_shm = true;
++    buf->wl_buffer = nullptr;
++    buf->shm_data = nullptr;
++    buf->size = 0;
++    return buf;
++}
++
++bool update_client_target_shm(display *display, buffer *buffer) {
++    if (!display || !display->shm || !buffer)
++        return false;
++    uint32_t shm_format = ConvertHalFormatToShm(buffer->metadata.format);
++    if (shm_format == (uint32_t)-EINVAL)
++        return false;
++    if (buffer->metadata.opaque && shm_format == WL_SHM_FORMAT_ARGB8888)
++        shm_format = WL_SHM_FORMAT_XRGB8888;
++
++    auto &pool = client_target_shm_pool();
++    if (pool.shm != display->shm || pool.width != buffer->metadata.width
++        || pool.height != buffer->metadata.height || pool.shm_format != shm_format) {
++        destroy_shm_slots(pool);
++        pool.shm = display->shm;
++        pool.width = buffer->metadata.width;
++        pool.height = buffer->metadata.height;
++        pool.shm_format = shm_format;
++    }
++
++    /* Up to 3 wl_shm slots (front + back + one in flight), mirroring prime-copy.cpp. */
++    constexpr size_t kMaxSlots = 3;
++    shm_slot *slot = nullptr;
++    {
++        std::unique_lock<std::mutex> lock(pool.mutex);
++        auto find_free = [&]() -> shm_slot * {
++            shm_slot *best = nullptr;
++            for (auto &x : pool.slots)
++                if (!x.busy && (!best || x.last_used < best->last_used))
++                    best = &x;
++            return best;
++        };
++        slot = find_free();
++        if (!slot && pool.slots.size() < kMaxSlots) {
++            if (!make_shm_slot(display, pool))
++                return false;
++            slot = &pool.slots.back();
++        }
++        if (!slot && !pool.released.wait_for(lock, std::chrono::milliseconds(100),
++                                             [&] { return (slot = find_free()) != nullptr; })) {
++            static int count = 0;
++            if ((count++ % 100) == 0)
++                ALOGE("client target wl_shm: compositor released none of %zu slots within 100 ms; "
++                      "reusing the oldest (%d times)", pool.slots.size(), count);
++            slot = &*std::min_element(pool.slots.begin(), pool.slots.end(),
++                                      [](const shm_slot &a, const shm_slot &b) {
++                                          return a.last_used < b.last_used;
++                                      });
++        }
++        slot->busy = true;
++        slot->last_used = ++pool.frame;
++    }
++
++    buffer->shm_data = slot->shm_data;
++    buffer->size = slot->size;
++    buffer->wl_buffer = slot->wl_buffer;
++
++    bool ok = false;
++    display->egl_work_queue.emplace_back([display, buffer, &ok] {
++        ok = egl_render_to_pixels(display, buffer);
++    });
++    sem_post(&display->egl_go);
++    sem_wait(&display->egl_done);
++
++    if (!ok) {
++        buffer->wl_buffer = nullptr;
++        buffer->shm_data = nullptr;
++        buffer->size = 0;
++        std::lock_guard<std::mutex> lock(pool.mutex);
++        slot->busy = false;
++        pool.released.notify_all();
++        return false;
++    }
++    if (!pool.logged_first) {
++        pool.logged_first = true;
++        ALOGI("client target wl_shm: first frame %ux%u read back via EGL and attached",
++              pool.width, pool.height);
++    }
++    return true;
++}
+diff --git a/hwcomposer/gralloc_handler.h b/hwcomposer/gralloc_handler.h
+index 261bdf8..f7daf3e 100644
+--- a/hwcomposer/gralloc_handler.h
++++ b/hwcomposer/gralloc_handler.h
+@@ -31,6 +31,11 @@
+ #include "wayland-hwc.h"
+ 
+ std::unique_ptr<buffer> create_shm_wl_buffer(display *display, const buffer_metadata& metadata, buffer_handle_t handle);
++/* Client-target wl_shm fallback (used when prime_create_buffer() cannot start): lightweight
++ * handle wrapper backed by a release-tracked multi-buffer wl_shm pool and synchronous EGL
++ * read-back after the acquire fence. */
++std::unique_ptr<buffer> create_client_target_shm_buffer(display *display, const buffer_metadata& metadata, buffer_handle_t handle);
++bool update_client_target_shm(display *display, buffer *buffer);
+ /* One memory plane of a dma-buf buffer (zwp_linux_buffer_params_v1.add). */
+ struct dmabuf_plane {
+     int fd;
+diff --git a/hwcomposer/hwcomposer.cpp b/hwcomposer/hwcomposer.cpp
+index 1d6214e..d3a5687 100644
+--- a/hwcomposer/hwcomposer.cpp
++++ b/hwcomposer/hwcomposer.cpp
+@@ -153,7 +153,9 @@ namespace {
+                             : "same-GPU direct (buffer attached as rendered)", decided);
+             }
+         }
+-        if (buf && buf->prime != prime) {
++        /* A client-target buffer (cross-GPU copy, or its wl_shm fallback) is valid while the copy
++         * path is chosen; every other buffer is valid while it is not. */
++        if (buf && (buf->prime || buf->client_target_shm) != prime) {
+             auto it = pdev->display->buffer_map.find(layer->handle);
+             erase_cached_buffer(pdev, it);
+             buf = nullptr;
+@@ -173,9 +175,20 @@ namespace {
+                 && layer->handle
+                 && !gralloc_handler.displayable_buffer(pdev->display, layer->handle);
+             std::unique_ptr<buffer> result;
+-            if (prime)
++            if (prime) {
+                 result = create_prime_wl_buffer(pdev->display, metadata, layer->handle);
+-            else if (layer->flags & HWC_IS_CURSOR_LAYER)
++                if (!result) {
++                    /* No cross-GPU copy: the client target would stay invisible (prime-copy.cpp
++                     * needs external_memory_fd on the NVIDIA device, which Android's venus Mesa
++                     * does not expose). Present it through a release-tracked wl_shm pool instead;
++                     * the EGL read-back runs after the acquire fence. */
++                    static int fallback_count = 0;
++                    if ((fallback_count++ % 300) == 0)
++                        ALOGW("client target: no cross-GPU copy, presenting it through wl_shm (%d times)",
++                              fallback_count);
++                    result = create_client_target_shm_buffer(pdev->display, metadata, layer->handle);
++                }
++            } else if (layer->flags & HWC_IS_CURSOR_LAYER)
+                 result = pdev->display->cursor_handler->create_buffer(pdev, metadata, layer);
+             else if (undisplayable) {
+                 static int undisp_count = 0;
+@@ -195,7 +208,9 @@ namespace {
+         }
+ 
+         buf->unused_frames = 0;
+-        if (buf->isShm)
++        /* A client-target fallback is read back in apply_hwc_layer_to_surface_context(), after the
++         * acquire fence; reading here would copy a frame the GPU has not finished yet. */
++        if (buf->isShm && !buf->client_target_shm)
+             gralloc_handler.update_shm_buffer(pdev->display, buf);
+         return buf;
+     }
+@@ -459,6 +474,11 @@ static int apply_hwc_layer_to_surface_context(waydroid_hwc_composer_device_1 *pd
+      * the block-linear original would be a fatal import error in the compositor. */
+     if (buf->prime && prime_copy(pdev->display, buf) != 0)
+         goto out;
++    /* Client target without a copier: read it back into a released wl_shm slot now, after its
++     * acquire fence. A failed read-back releases the slot and drops the frame instead of
++     * attaching stale or uninitialized pixels. */
++    if (buf->client_target_shm && !update_client_target_shm(pdev->display, buf))
++        goto out;
+ 
+     surface_context.attach_buffer(*buf);
+     apply_surface_damage(hwc_layer, surface_context);
+diff --git a/hwcomposer/wayland-hwc.cpp b/hwcomposer/wayland-hwc.cpp
+index 8ef25db..2b5d1ef 100644
+--- a/hwcomposer/wayland-hwc.cpp
++++ b/hwcomposer/wayland-hwc.cpp
+@@ -110,6 +110,8 @@ struct buffer;
+ buffer::~buffer() {
+     if (prime)
+         prime_release_source(prime_source);   /* wl_buffer belongs to the copy-target pool */
++    else if (client_target_shm)
++        return;   /* wl_buffer and shm_data belong to the client-target shm pool */
+     else
+         wl_buffer_destroy(wl_buffer);
+     if (isShm)
+diff --git a/hwcomposer/wayland-hwc.h b/hwcomposer/wayland-hwc.h
+index a85fc7d..221167d 100644
+--- a/hwcomposer/wayland-hwc.h
++++ b/hwcomposer/wayland-hwc.h
+@@ -157,6 +157,10 @@ struct buffer {
+      * imported source image, released with the buffer. */
+     bool prime = false;
+     void *prime_source = nullptr;
++    /* Client target presented through the pooled wl_shm fallback because no cross-GPU copy
++     * could start (prime-copy.cpp copier unavailable): wl_buffer and shm_data are borrowed
++     * from the shared client-target shm pool and re-pointed every frame after read-back. */
++    bool client_target_shm = false;
+ 
+     ~buffer();
+ };
