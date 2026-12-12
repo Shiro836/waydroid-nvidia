@@ -1157,6 +1157,12 @@ wl_srv_state_t *wl_srv_create(const char *socket_name, uint32_t guest_w, uint32_
         free(srv);
         return NULL;
     }
+#if WAYLAND_VERSION_MAJOR > 1 || (WAYLAND_VERSION_MAJOR == 1 && WAYLAND_VERSION_MINOR >= 23)
+    /* Raise outgoing client ring buffer above libwayland's 4096 B default so
+     * presentation/release bursts during guest shader-compile stalls do not
+     * trigger "Data too big for buffer" and disconnect hwcomposer. */
+    wl_display_set_default_max_buffer_size(srv->display, 256 * 1024);
+#endif
     srv->loop = wl_display_get_event_loop(srv->display);
 
     wl_display_init_shm(srv->display);
