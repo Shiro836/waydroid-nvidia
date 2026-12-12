@@ -301,6 +301,7 @@ scanf	identical	scanf	-
 sched_get_priority_max	identical	sched_get_priority_max	-
 sched_get_priority_min	identical	sched_get_priority_min	-
 sched_getaffinity	identical	sched_getaffinity	-
+sched_getscheduler	identical	sched_getscheduler	-
 sched_yield	identical	sched_yield	-
 select	identical	select	-
 sem_destroy	identical	sem_destroy	-
