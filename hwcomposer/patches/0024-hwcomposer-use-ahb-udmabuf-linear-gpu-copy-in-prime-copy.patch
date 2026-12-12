@@ -1,0 +1,414 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Noocktall Klown S." <nklowns@gmail.com>
+Date: Sat, 12 Dec 2026 16:00:20 -0300
+Subject: [PATCH] hwcomposer: use AHB -> udmabuf LINEAR GPU copy in prime-copy
+ when external_memory_fd is absent
+
+What: extends prime-copy.cpp (patch 0014) so that when the NVIDIA Vulkan
+device lacks VK_KHR_external_memory_fd / VK_EXT_external_memory_dma_buf
+but exposes VK_ANDROID_external_memory_android_hardware_buffer (Android's
+venus Mesa), the cross-GPU copier uses GPU-to-GPU vkCmdCopyImage from the
+wrapped client-target AHB into a pooled DRM_FORMAT_MOD_LINEAR udmabuf
+GraphicBuffer (allocated via GRALLOC_USAGE_SW_READ_OFTEN | USAGE_HW_TEXTURE),
+and attaches that target's dma-buf fd directly via zwp_linux_dmabuf_v1.
+
+Why: avoids CPU glReadPixels / wl_shm fallback in venus mode on hybrid
+hosts. Measured at 1920x1080 on a hybrid Intel Iris Xe + RTX 3060 host
+(NVIDIA open 620.85.02): composer CPU drops from 55-57% (wl_shm read-back)
+to 1.7% (matching nvidia-prolapse/NVK), cage CPU drops from 7-8% to
+1.7-2.3%, p50/p95 frame times are 16.6/17.6 ms, RGB channels are exact,
+tearing is 0.0 px across a moving vertical bar, and zero kernel Xid/NVRM
+errors occur. The pooled wl_shm fallback (patch 0023) remains as a safety
+net if AHB import or udmabuf allocation is unavailable. Zero change to the
+existing fd-based path on NVK / nvidia-prolapse.
+
+Licence: Apache-2.0, as prime-copy.cpp.
+---
+ hwcomposer/prime-copy.cpp | 278 +++++++++++++++++++++++++++++++++++---
+ 1 file changed, 261 insertions(+), 17 deletions(-)
+
+diff --git a/hwcomposer/prime-copy.cpp b/hwcomposer/prime-copy.cpp
+index d586e4a..081d743 100644
+--- a/hwcomposer/prime-copy.cpp
++++ b/hwcomposer/prime-copy.cpp
+@@ -14,7 +14,10 @@
+  * Copyright 2026 waydroid-nvidia-prolapse. Apache-2.0.
+  */
+ #define VK_NO_PROTOTYPES 1
++#define VK_USE_PLATFORM_ANDROID_KHR 1
+ #include "prime-copy.h"
++#include <ui/GraphicBuffer.h>
++#include <cros_gralloc/cros_gralloc_handle.h>
+ 
+ #include <algorithm>
+ #include <chrono>
+@@ -103,14 +106,16 @@ namespace {
+     X(vkFreeMemory) X(vkBindImageMemory) X(vkCreateBuffer) X(vkDestroyBuffer) \
+     X(vkGetBufferMemoryRequirements) X(vkBindBufferMemory) X(vkGetMemoryFdKHR) \
+     X(vkGetMemoryFdPropertiesKHR) X(vkBeginCommandBuffer) X(vkEndCommandBuffer) \
+-    X(vkResetCommandBuffer) X(vkCmdPipelineBarrier) X(vkCmdCopyImageToBuffer) X(vkQueueSubmit) \
++    X(vkResetCommandBuffer) X(vkCmdPipelineBarrier) X(vkCmdCopyImageToBuffer) X(vkCmdCopyImage) X(vkQueueSubmit) \
+     X(vkWaitForFences) X(vkResetFences)
+ 
+ struct copier;
+ struct target {
+     copier *owner = nullptr;
+     VkBuffer buffer = VK_NULL_HANDLE;
++    VkImage image = VK_NULL_HANDLE;               /* AHB mode: imported LINEAR udmabuf image */
+     VkDeviceMemory memory = VK_NULL_HANDLE;
++    android::sp<android::GraphicBuffer> gb;       /* AHB mode: owns the udmabuf dma-buf fd */
+     struct wl_buffer *wl_buffer = nullptr;
+     bool busy = false;          /* attached and not yet released by the compositor */
+     uint64_t last_used = 0;
+@@ -120,7 +125,8 @@ struct source {
+     copier *owner = nullptr;
+     VkImage image = VK_NULL_HANDLE;
+     VkDeviceMemory memory = VK_NULL_HANDLE;
+-    uint32_t width = 0, height = 0, drm_format = 0, bpp = 0;
++    android::sp<android::GraphicBuffer> gb;       /* AHB mode: keeps WRAP_HANDLE alive */
++    uint32_t width = 0, height = 0, drm_format = 0, bpp = 0, hal_format = 0;
+ };
+ 
+ struct copier {
+@@ -134,11 +140,14 @@ struct copier {
+     VkCommandPool pool = VK_NULL_HANDLE;
+     VkCommandBuffer cmd = VK_NULL_HANDLE;
+     VkFence fence = VK_NULL_HANDLE;
++    bool use_ahb = false;              /* true on Android Venus (AHB -> udmabuf LINEAR GPU copy) */
++    bool has_foreign = false;
+     uint32_t sysmem_type_bits = 0;     /* HOST_VISIBLE and not DEVICE_LOCAL */
+     VkPhysicalDeviceMemoryProperties mem_props{};
+ #define DECL(f) PFN_##f f = nullptr;
+     VK_FUNCS(DECL) VK_DEV_FUNCS(DECL)
+ #undef DECL
++    PFN_vkGetAndroidHardwareBufferPropertiesANDROID vkGetAndroidHardwareBufferPropertiesANDROID = nullptr;
+ 
+     /* copy targets for the current geometry/format; release events come from the Wayland thread */
+     std::mutex mutex;
+@@ -200,18 +209,39 @@ bool init_copier(copier *c)
+         return false;
+     }
+ 
+-    const char *exts[] = {
+-        VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
+-        VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME, VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME,
+-    };
+     c->vkEnumerateDeviceExtensionProperties(c->pdev, nullptr, &n, nullptr);
+     std::vector<VkExtensionProperties> have(n);
+     c->vkEnumerateDeviceExtensionProperties(c->pdev, nullptr, &n, have.data());
+-    for (const char *e : exts) {
+-        if (std::none_of(have.begin(), have.end(), [&](auto &h) { return !strcmp(h.extensionName, e); })) {
+-            ALOGE("prime: the NVIDIA Vulkan device lacks %s", e);
+-            return false;
++    auto has_ext = [&](const char *name) {
++        return std::any_of(have.begin(), have.end(), [&](auto &h) { return !strcmp(h.extensionName, name); });
++    };
++    const char *fd_exts[] = {
++        VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
++        VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME, VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME,
++    };
++    std::vector<const char *> enabled_exts;
++    bool fd_ok = true;
++    for (const char *e : fd_exts)
++        if (!has_ext(e)) { fd_ok = false; break; }
++    if (fd_ok) {
++        c->use_ahb = false;
++        c->has_foreign = true;
++        enabled_exts.assign(fd_exts, fd_exts + 4);
++    } else if (has_ext(VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME)) {
++        c->use_ahb = true;
++        c->has_foreign = has_ext(VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME);
++        enabled_exts.push_back(VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME);
++        if (c->has_foreign)
++            enabled_exts.push_back(VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME);
++        ALOGI("prime: using zero-copy AHB -> udmabuf LINEAR GPU copy (foreign=%d)", (int)c->has_foreign);
++    } else {
++        for (const char *e : fd_exts) {
++            if (!has_ext(e)) {
++                ALOGE("prime: the NVIDIA Vulkan device lacks %s (and no AHB)", e);
++                return false;
++            }
+         }
++        return false;
+     }
+ 
+     /* A transfer-capable queue; NVK's copies run on the copy-engine class of that channel. */
+@@ -239,17 +269,25 @@ bool init_copier(copier *c)
+     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+     dci.queueCreateInfoCount = 1;
+     dci.pQueueCreateInfos = &qci;
+-    dci.enabledExtensionCount = sizeof(exts) / sizeof(exts[0]);
+-    dci.ppEnabledExtensionNames = exts;
++    dci.enabledExtensionCount = (uint32_t)enabled_exts.size();
++    dci.ppEnabledExtensionNames = enabled_exts.data();
+     r = c->vkCreateDevice(c->pdev, &dci, nullptr, &c->dev);
+     if (r != VK_SUCCESS) {
+         ALOGE("prime: vkCreateDevice failed: %s", vk_err(r));
+         return false;
+     }
+ #define LOAD(f) c->f = (PFN_##f)c->vkGetDeviceProcAddr(c->dev, #f); \
+-    if (!c->f) { ALOGE("prime: Vulkan device entry point " #f " missing"); return false; }
++    if (!c->f && !c->use_ahb) { ALOGE("prime: Vulkan device entry point " #f " missing"); return false; }
+     VK_DEV_FUNCS(LOAD)
+ #undef LOAD
++    if (c->use_ahb) {
++        c->vkGetAndroidHardwareBufferPropertiesANDROID =
++            (PFN_vkGetAndroidHardwareBufferPropertiesANDROID)c->vkGetDeviceProcAddr(c->dev, "vkGetAndroidHardwareBufferPropertiesANDROID");
++        if (!c->vkGetAndroidHardwareBufferPropertiesANDROID || !c->vkCmdCopyImage || !c->vkCreateImage || !c->vkAllocateMemory) {
++            ALOGE("prime: AHB Vulkan entry points missing");
++            return false;
++        }
++    }
+     c->vkGetDeviceQueue(c->dev, family, 0, &c->queue);
+ 
+     c->vkGetPhysicalDeviceMemoryProperties(c->pdev, &c->mem_props);
+@@ -258,7 +296,7 @@ bool init_copier(copier *c)
+         if ((f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && !(f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
+             c->sysmem_type_bits |= 1u << i;
+     }
+-    if (!c->sysmem_type_bits) {
++    if (!c->use_ahb && !c->sysmem_type_bits) {
+         ALOGE("prime: the NVIDIA Vulkan device has no host-visible system-memory type");
+         return false;
+     }
+@@ -334,17 +372,128 @@ void destroy_targets(copier *c)
+     for (auto &t : c->targets) {
+         /* The compositor keeps its own reference to the dma-buf; destroying the wl_buffer and
+          * freeing our memory while it is still on screen is safe. */
+-        wl_buffer_destroy(t.wl_buffer);
+-        c->vkDestroyBuffer(c->dev, t.buffer, nullptr);
+-        c->vkFreeMemory(c->dev, t.memory, nullptr);
++        if (t.wl_buffer) wl_buffer_destroy(t.wl_buffer);
++        if (t.buffer) c->vkDestroyBuffer(c->dev, t.buffer, nullptr);
++        if (t.image) c->vkDestroyImage(c->dev, t.image, nullptr);
++        if (t.memory) c->vkFreeMemory(c->dev, t.memory, nullptr);
++        t.gb.clear();
+     }
+     c->targets.clear();
+ }
+ 
+ /* One sysmem LINEAR copy target: pitch = align(width * bpp, 256), size = align(pitch * height,
+  * 4096), offset 0, modifier LINEAR (the stock request). Appended to c->targets under c->mutex. */
++bool import_ahb_image(copier *c, AHardwareBuffer *ahb, uint32_t w, uint32_t h,
++                      VkFormat fmt, VkImageUsageFlags usage, VkImage *out_img, VkDeviceMemory *out_mem)
++{
++    VkExternalMemoryImageCreateInfo ext{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO};
++    ext.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
++    VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
++    ici.pNext = &ext;
++    ici.imageType = VK_IMAGE_TYPE_2D;
++    ici.format = fmt;
++    ici.extent = {w, h, 1};
++    ici.mipLevels = 1;
++    ici.arrayLayers = 1;
++    ici.samples = VK_SAMPLE_COUNT_1_BIT;
++    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
++    ici.usage = usage;
++    ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
++    ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
++    VkImage img = VK_NULL_HANDLE;
++    VkResult r = c->vkCreateImage(c->dev, &ici, nullptr, &img);
++    if (r != VK_SUCCESS) {
++        ALOGE("prime-ahb: vkCreateImage(%ux%u usage=0x%x) failed: %s", w, h, usage, vk_err(r));
++        return false;
++    }
++    VkAndroidHardwareBufferPropertiesANDROID props{VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID};
++    r = c->vkGetAndroidHardwareBufferPropertiesANDROID(c->dev, ahb, &props);
++    if (r != VK_SUCCESS || props.memoryTypeBits == 0) {
++        ALOGE("prime-ahb: vkGetAndroidHardwareBufferPropertiesANDROID failed: %s (bits=0x%x)", vk_err(r), props.memoryTypeBits);
++        c->vkDestroyImage(c->dev, img, nullptr);
++        return false;
++    }
++    uint32_t mt = pick_type(c, props.memoryTypeBits);
++    VkMemoryDedicatedAllocateInfo ded{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};
++    ded.image = img;
++    VkImportAndroidHardwareBufferInfoANDROID imp{VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID};
++    imp.pNext = &ded;
++    imp.buffer = ahb;
++    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
++    mai.pNext = &imp;
++    mai.allocationSize = props.allocationSize;
++    mai.memoryTypeIndex = mt;
++    VkDeviceMemory mem = VK_NULL_HANDLE;
++    r = c->vkAllocateMemory(c->dev, &mai, nullptr, &mem);
++    if (r != VK_SUCCESS) {
++        ALOGE("prime-ahb: vkAllocateMemory(size=%llu mt=%u) failed: %s", (unsigned long long)props.allocationSize, mt, vk_err(r));
++        c->vkDestroyImage(c->dev, img, nullptr);
++        return false;
++    }
++    r = c->vkBindImageMemory(c->dev, img, mem, 0);
++    if (r != VK_SUCCESS) {
++        ALOGE("prime-ahb: vkBindImageMemory failed: %s", vk_err(r));
++        c->vkFreeMemory(c->dev, mem, nullptr);
++        c->vkDestroyImage(c->dev, img, nullptr);
++        return false;
++    }
++    *out_img = img;
++    *out_mem = mem;
++    return true;
++}
++
++int hal_format_for_drm(uint32_t drm_format)
++{
++    switch (drm_format) {
++        case DRM_FORMAT_XBGR8888: return HAL_PIXEL_FORMAT_RGBX_8888;
++        case DRM_FORMAT_ABGR8888: default: return HAL_PIXEL_FORMAT_RGBA_8888;
++    }
++}
++
+ bool make_target(display *d, copier *c)
+ {
++    if (c->use_ahb) {
++        VkFormat vkfmt; uint32_t bpp;
++        if (!vk_format_for(c->t_format, &vkfmt, &bpp))
++            return false;
++        const uint64_t usage = android::GraphicBuffer::USAGE_SW_READ_OFTEN | android::GraphicBuffer::USAGE_HW_TEXTURE;
++        android::sp<android::GraphicBuffer> gb = new android::GraphicBuffer(
++            c->t_width, c->t_height, hal_format_for_drm(c->t_format), 1, usage, "waydroid-prime-ahb");
++        if (gb->initCheck() != android::OK || !gb->getNativeBuffer() || !gb->getNativeBuffer()->handle) {
++            ALOGE("prime-ahb: GraphicBuffer(%ux%u) alloc failed: %d", c->t_width, c->t_height, gb->initCheck());
++            return false;
++        }
++        const auto *ch = reinterpret_cast<const cros_gralloc_handle *>(gb->getNativeBuffer()->handle);
++        if (ch->fds[0] < 0 || ch->format_modifier != 0) {
++            ALOGE("prime-ahb: target GraphicBuffer is not LINEAR udmabuf (fd=%d mod=0x%llx)",
++                  ch->fds[0], (unsigned long long)ch->format_modifier);
++            return false;
++        }
++        target t;
++        t.owner = c;
++        t.gb = gb;
++        if (!import_ahb_image(c, gb->toAHardwareBuffer(), c->t_width, c->t_height, vkfmt,
++                              VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
++                              &t.image, &t.memory)) {
++            return false;
++        }
++        zwp_linux_buffer_params_v1 *params = zwp_linux_dmabuf_v1_create_params(d->dmabuf);
++        zwp_linux_buffer_params_v1_add(params, ch->fds[0], 0, ch->offsets[0], ch->strides[0], 0, 0);
++        t.wl_buffer = zwp_linux_buffer_params_v1_create_immed(params, c->t_width, c->t_height, c->t_format, 0);
++        zwp_linux_buffer_params_v1_destroy(params);
++        if (!t.wl_buffer) {
++            c->vkDestroyImage(c->dev, t.image, nullptr);
++            c->vkFreeMemory(c->dev, t.memory, nullptr);
++            return false;
++        }
++        c->targets.push_back(std::move(t));
++        target &placed = c->targets.back();
++        wl_buffer_add_listener(placed.wl_buffer, &target_listener, &placed);
++        ALOGI("prime-ahb: zero-copy target %zu: %ux%u fourcc 0x%x stride %u modifier 0x%llx (udmabuf)",
++              c->targets.size(), c->t_width, c->t_height, c->t_format, ch->strides[0],
++              (unsigned long long)ch->format_modifier);
++        return true;
++    }
+     const VkDeviceSize size = ((VkDeviceSize)c->t_pitch * c->t_height + 0xfff) & ~(VkDeviceSize)0xfff;
+     VkExternalMemoryBufferCreateInfo ext{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
+     ext.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+@@ -427,6 +576,27 @@ std::unique_ptr<buffer> prime_create_buffer(display *d, const buffer_metadata &m
+     s->height = metadata.height;
+     s->drm_format = drm_format;
+     s->bpp = bpp;
++    s->hal_format = metadata.format;
++    if (c->use_ahb) {
++        s->gb = new android::GraphicBuffer(
++            (native_handle_t *)handle, android::GraphicBuffer::WRAP_HANDLE,
++            metadata.width, metadata.height, metadata.format, 1,
++            (uint64_t)android::GraphicBuffer::USAGE_HW_TEXTURE,
++            metadata.pixel_stride);
++        if (!import_ahb_image(c, s->gb->toAHardwareBuffer(), metadata.width, metadata.height, fmt,
++                              VK_IMAGE_USAGE_TRANSFER_SRC_BIT, &s->image, &s->memory)) {
++            delete s;
++            return nullptr;
++        }
++        ALOGI("prime-ahb: client target %ux%u fourcc 0x%x modifier 0x%llx imported via AHB",
++              metadata.width, metadata.height, drm_format, (unsigned long long)modifier);
++        auto buf = std::make_unique<buffer>();
++        buf->metadata = metadata;
++        buf->handle = handle;
++        buf->prime = true;
++        buf->prime_source = s;
++        return buf;
++    }
+ 
+     VkSubresourceLayout plane{};
+     plane.offset = offset;
+@@ -576,6 +746,80 @@ int prime_copy(display *d, buffer *buf)
+     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+     c->vkResetCommandBuffer(c->cmd, 0);
+     c->vkBeginCommandBuffer(c->cmd, &bi);
++    if (c->use_ahb) {
++        const uint32_t ext_qf = c->has_foreign ? VK_QUEUE_FAMILY_FOREIGN_EXT : VK_QUEUE_FAMILY_IGNORED;
++        const uint32_t own_qf = c->has_foreign ? c->queue_family : VK_QUEUE_FAMILY_IGNORED;
++        VkImageMemoryBarrier pre[2]{};
++        pre[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
++        pre[0].srcAccessMask = 0;
++        pre[0].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
++        pre[0].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
++        pre[0].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
++        pre[0].srcQueueFamilyIndex = ext_qf;
++        pre[0].dstQueueFamilyIndex = own_qf;
++        pre[0].image = s->image;
++        pre[0].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
++        pre[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
++        pre[1].srcAccessMask = 0;
++        pre[1].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
++        pre[1].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
++        pre[1].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
++        pre[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++        pre[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++        pre[1].image = t->image;
++        pre[1].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
++        c->vkCmdPipelineBarrier(c->cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
++                                0, 0, nullptr, 0, nullptr, 2, pre);
++        VkImageCopy ic{};
++        ic.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
++        ic.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
++        ic.extent = {s->width, s->height, 1};
++        c->vkCmdCopyImage(c->cmd, s->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
++                          t->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic);
++        VkImageMemoryBarrier post[2]{};
++        post[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
++        post[0].srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
++        post[0].dstAccessMask = 0;
++        post[0].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
++        post[0].newLayout = VK_IMAGE_LAYOUT_GENERAL;
++        post[0].srcQueueFamilyIndex = own_qf;
++        post[0].dstQueueFamilyIndex = ext_qf;
++        post[0].image = s->image;
++        post[0].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
++        post[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
++        post[1].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
++        post[1].dstAccessMask = 0;
++        post[1].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
++        post[1].newLayout = VK_IMAGE_LAYOUT_GENERAL;
++        post[1].srcQueueFamilyIndex = own_qf;
++        post[1].dstQueueFamilyIndex = ext_qf;
++        post[1].image = t->image;
++        post[1].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
++        c->vkCmdPipelineBarrier(c->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
++                                0, 0, nullptr, 0, nullptr, 2, post);
++        VkResult r = c->vkEndCommandBuffer(c->cmd);
++        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
++        si.commandBufferCount = 1;
++        si.pCommandBuffers = &c->cmd;
++        if (r == VK_SUCCESS)
++            r = c->vkQueueSubmit(c->queue, 1, &si, c->fence);
++        if (r == VK_SUCCESS)
++            r = c->vkWaitForFences(c->dev, 1, &c->fence, VK_TRUE, 1000000000ull);
++        c->vkResetFences(c->dev, 1, &c->fence);
++        if (r != VK_SUCCESS) {
++            ALOGE("prime-ahb: GPU copy failed: %s; frame not presented", vk_err(r));
++            std::lock_guard<std::mutex> lock(c->mutex);
++            t->busy = false;
++            return -1;
++        }
++        buf->wl_buffer = t->wl_buffer;
++        if (!c->logged_first) {
++            c->logged_first = true;
++            ALOGI("prime-ahb: first ZERO-COPY cross-GPU frame: %ux%u copied on GPU into LINEAR udmabuf and attached",
++                  s->width, s->height);
++        }
++        return 0;
++    }
+     /* acquire the image from its producer (SurfaceFlinger's GPU work, already complete: the
+      * caller waited for the acquire fence) */
+     VkImageMemoryBarrier ib{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
