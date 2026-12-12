@@ -1,0 +1,80 @@
+From 09fb7ca8d824616712e8d3b2639240087800e3d5 Mon Sep 17 00:00:00 2001
+From: Yiwei Zhang <zzyiwei@chromium.org>
+Date: Mon, 27 Jul 2026 02:26:37 -0700
+Subject: [PATCH] venus: ensure cached vn_ring_submit batches are bounded
+
+The prior fix can still end up with unbounded leak since the actual
+shmem count in the storage isn't tracked. This change reverts the prior
+fix while avoiding caching over-sized batch. Practically, there's no
+need to cache more since the malloc overhead is trivial as compared to
+indirect uploads.
+
+Fixes: 2cf1f6cb508 ("venus: fix unbound malloc leak in vn_ring_get_submits")
+Part-of: <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/43229>
+---
+ src/virtio/vulkan/vn_ring.c | 33 ++++++++++++++++++++++-----------
+ 1 file changed, 22 insertions(+), 11 deletions(-)
+
+diff --git a/src/virtio/vulkan/vn_ring.c b/src/virtio/vulkan/vn_ring.c
+index ff72774d2438..2d75f051ed7b 100644
+--- a/src/virtio/vulkan/vn_ring.c
++++ b/src/virtio/vulkan/vn_ring.c
+@@ -17,6 +17,9 @@
+ 
+ #define VN_RING_IDLE_TIMEOUT_NS (1ull * 1000 * 1000)
+ 
++/* for better recycle of the vn_ring_submit batch */
++#define VN_MIN_SHMEM_COUNT (2)
++
+ static_assert(ATOMIC_INT_LOCK_FREE == 2 && sizeof(atomic_uint) == 4,
+               "vn_ring_shared requires lock-free 32-bit atomic_uint");
+ 
+@@ -168,7 +171,12 @@ vn_ring_retire_submits(struct vn_ring *ring, uint32_t seqno)
+       for (uint32_t i = 0; i < submit->shmem_count; i++)
+          vn_renderer_shmem_unref(renderer, submit->shmems[i]);
+ 
+-      list_move_to(&submit->head, &ring->free_submits);
++      if (submit->shmem_count <= VN_MIN_SHMEM_COUNT) {
++         list_move_to(&submit->head, &ring->free_submits);
++      } else {
++         list_del(&submit->head);
++         free(submit);
++      }
+    }
+ }
+ 
+@@ -418,18 +426,21 @@ vn_ring_get_id(struct vn_ring *ring)
+ static struct vn_ring_submit *
+ vn_ring_get_submit(struct vn_ring *ring, uint32_t shmem_count)
+ {
+-   list_for_each_entry_safe(struct vn_ring_submit, submit,
+-                            &ring->free_submits, head) {
+-      if (submit->shmem_count >= shmem_count) {
+-         list_del(&submit->head);
+-         return submit;
+-      }
++   struct vn_ring_submit *submit;
++
++   if (shmem_count <= VN_MIN_SHMEM_COUNT &&
++       !list_is_empty(&ring->free_submits)) {
++      submit =
++         list_first_entry(&ring->free_submits, struct vn_ring_submit, head);
++      list_del(&submit->head);
++   } else {
++      const size_t submit_size =
++         offsetof(struct vn_ring_submit,
++                  shmems[MAX2(shmem_count, VN_MIN_SHMEM_COUNT)]);
++      submit = malloc(submit_size);
+    }
+ 
+-   const uint32_t min_shmem_count = 2;
+-   const size_t submit_size = offsetof(
+-      struct vn_ring_submit, shmems[MAX2(shmem_count, min_shmem_count)]);
+-   return malloc(submit_size);
++   return submit;
+ }
+ 
+ static bool
+-- 
+GitLab
+
