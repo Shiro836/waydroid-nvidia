@@ -79,7 +79,7 @@ checkout() { # comp -> prints fresh checkout dir on fd, worktrees tracked for cl
 do_mesa() {
     say "mesa: fresh $MESA_BASE + series -> cross-build x86 + x86_64 libvulkan_virtio.so"
     local d; d=$(checkout mesa) || { bad mesa "checkout"; return; }
-    git -C "$d" am -q "$REPO"/patches/mesa/0001-*.patch "$REPO"/patches/mesa/0002-*.patch \
+    git -C "$d" am -q "$REPO"/patches/mesa/0001-*.patch "$REPO"/patches/mesa/0002-*.patch "$REPO"/patches/mesa/0004-*.patch \
         && git -C "$d" apply "$REPO/patches/mesa/0003-wip-ahb-memory-steering.patch" \
         || { bad mesa "patch apply"; return; }
 

@@ -81,7 +81,7 @@ jobs:
           git -C mesa-src checkout -q FETCH_HEAD
           git -C mesa-src config user.email ci@waydroid-nvidia
           git -C mesa-src config user.name ci
-          git -C mesa-src am "$GITHUB_WORKSPACE"/patches/mesa/0001-*.patch "$GITHUB_WORKSPACE"/patches/mesa/0002-*.patch
+          git -C mesa-src am "$GITHUB_WORKSPACE"/patches/mesa/0001-*.patch "$GITHUB_WORKSPACE"/patches/mesa/0002-*.patch "$GITHUB_WORKSPACE"/patches/mesa/0004-*.patch
           git -C mesa-src apply "$GITHUB_WORKSPACE"/patches/mesa/0003-*.patch
       - name: Build libvulkan_virtio.so
         run: |
