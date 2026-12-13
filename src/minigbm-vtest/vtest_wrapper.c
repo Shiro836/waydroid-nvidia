@@ -165,6 +165,30 @@ vtest_connect(void)
 
 /* ---------------- gbm_ops implementation ---------------- */
 
+/* On x86_64, NVIDIA's Vulkan driver imports external udmabuf fds on memory
+ * type 0 with non-snooped PCIe accesses while the kernel maps udmabuf pages
+ * Write-Back (WB) on the CPU. Without explicit CPU cache-line flushes,
+ * kernel-zeroed pages or prior CPU writes remain dirty in L1/L2/L3 and
+ * overwrite GPU writes (and stale clean lines hide GPU writes) in 64-byte
+ * cache-line strips, while GPU reads miss dirty CPU writes. */
+static void
+vtest_cache_flush(const void *ptr, size_t size)
+{
+#if defined(__x86_64__) || defined(__i386__)
+   if (!ptr || !size)
+      return;
+   const uint8_t *p = (const uint8_t *)((uintptr_t)ptr & ~(uintptr_t)63);
+   const uint8_t *end = (const uint8_t *)ptr + size;
+   __builtin_ia32_mfence();
+   for (; p < end; p += 64)
+      __builtin_ia32_clflush(p);
+   __builtin_ia32_mfence();
+#else
+   (void)ptr;
+   (void)size;
+#endif
+}
+
 static uint32_t
 vtest_get_gbm_format(uint32_t drm_format)
 {
@@ -280,6 +304,17 @@ have_resp:;
       return -EIO;
    }
 
+   if (flags & VCMD_ALLOC_GPU_FLAG_MAPPABLE) {
+      const uint64_t alloc_size = d[5] | (uint64_t)d[6] << 32;
+      if (alloc_size > 0) {
+         void *p = mmap(NULL, (size_t)alloc_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+         if (p != MAP_FAILED) {
+            vtest_cache_flush(p, (size_t)alloc_size);
+            munmap(p, (size_t)alloc_size);
+         }
+      }
+   }
+
    args->out_fd = fd;
    args->out_stride = d[1];
    args->out_map_stride = d[2];
@@ -344,6 +379,7 @@ vtest_map(struct gbm_bo *gbm_bo, int w, int h, void **addr, void **map_data)
       }
       bo->map = p;
    }
+   vtest_cache_flush(bo->map, bo->size);
    *addr = bo->map;
    *map_data = bo->map;
 }
@@ -351,8 +387,11 @@ vtest_map(struct gbm_bo *gbm_bo, int w, int h, void **addr, void **map_data)
 static void
 vtest_unmap(struct gbm_bo *gbm_bo, void *map_data)
 {
-   /* keep the mapping cached until free(); minigbm maps/unmaps per lock */
-   (void)gbm_bo;
+   /* keep the mapping cached until free(); flush dirty CPU lines so the host
+    * GPU sees CPU writes and later evictions cannot clobber GPU writes. */
+   struct vtest_bo *bo = (struct vtest_bo *)gbm_bo;
+   if (bo && bo->map)
+      vtest_cache_flush(bo->map, bo->size);
    (void)map_data;
 }
 
