@@ -192,6 +192,7 @@ if has_stage protocols; then
     gen viewporter                        "$WP/stable/viewporter/viewporter.xml"
     gen presentation-time                 "$WP/stable/presentation-time/presentation-time.xml"
     gen linux-dmabuf-unstable-v1          "$WP/unstable/linux-dmabuf/linux-dmabuf-unstable-v1.xml"
+    gen linux-explicit-synchronization-unstable-v1 "$WP/unstable/linux-explicit-synchronization/linux-explicit-synchronization-unstable-v1.xml"
     gen tablet-unstable-v2                "$WP/unstable/tablet/tablet-unstable-v2.xml"
     gen relative-pointer-unstable-v1      "$WP/unstable/relative-pointer/relative-pointer-unstable-v1.xml"
     gen pointer-constraints-unstable-v1   "$WP/unstable/pointer-constraints/pointer-constraints-unstable-v1.xml"

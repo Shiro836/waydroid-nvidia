@@ -1,0 +1,209 @@
+From 9523b2f17d7079940b4ed1b0cc5ca341a75a7f7e Mon Sep 17 00:00:00 2001
+From: nklowns <nklowns@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 21:13:32 -0300
+Subject: [PATCH] hwcomposer: forward acquire fences via
+ zwp_linux_explicit_synchronization_v1
+
+When the Wayland compositor advertises
+zwp_linux_explicit_synchronization_v1 and a layer presents a direct
+dma-buf (not wl_shm and not copied in-composer via prime_copy), bind the
+per-surface synchronization object and pass hwc_layer->acquireFenceFd
+through zwp_linux_surface_synchronization_v1_set_acquire_fence() instead
+of blocking the HWC thread on CPU sync_wait().
+
+Layers that require in-composer access (prime_copy), wl_shm buffers, or
+compositors without zwp_linux_explicit_synchronization_v1 keep the
+existing sync_wait() path unchanged.
+---
+ hwcomposer/hwcomposer.cpp  | 19 ++++++++++++++++++-
+ hwcomposer/wayland-hwc.cpp | 33 ++++++++++++++++++++++++++++-----
+ hwcomposer/wayland-hwc.h   |  9 +++++++--
+ 3 files changed, 53 insertions(+), 8 deletions(-)
+
+diff --git a/hwcomposer/hwcomposer.cpp b/hwcomposer/hwcomposer.cpp
+index 1d6214e..c0df22b 100644
+--- a/hwcomposer/hwcomposer.cpp
++++ b/hwcomposer/hwcomposer.cpp
+@@ -425,6 +425,7 @@ static int apply_hwc_layer_to_surface_context(waydroid_hwc_composer_device_1 *pd
+     /* How long a layer's acquire fence may take before the frame is presented anyway. */
+     constexpr int acquireTimeoutMS = 1000;
+     int res = -1;
++    bool forward_acquire_fence = false;
+ 
+     if (!buf) {
+         buf = get_wl_buffer(pdev, hwc_layer, hwc_layer_index);
+@@ -443,7 +444,14 @@ static int apply_hwc_layer_to_surface_context(waydroid_hwc_composer_device_1 *pd
+      * frame is presented anyway: blocking the composer longer would freeze the whole display,
+      * and failing the layer used to skip set_position() and the wp_presentation feedback of an
+      * already committed buffer (window stuck in DRAW_PENDING). */
+-    if (hwc_layer->acquireFenceFd != -1) {
++    /* When the compositor advertises zwp_linux_explicit_synchronization_v1 and
++     * the layer presents a direct dma-buf (not wl_shm and not copied in HWC),
++     * forward acquireFenceFd directly to the compositor instead of stalling the
++     * HWC thread in CPU sync_wait(). */
++    forward_acquire_fence = (hwc_layer->acquireFenceFd != -1)
++        && surface_context.surface_sync != nullptr
++        && !buf->isShm && !buf->prime;
++    if (hwc_layer->acquireFenceFd != -1 && !forward_acquire_fence) {
+         if (sync_wait(hwc_layer->acquireFenceFd, acquireTimeoutMS) < 0) {
+             if (errno == ETIME)
+                 ALOGE("acquire fence %d of layer %zu not signalled after %d ms; presenting "
+@@ -461,6 +469,15 @@ static int apply_hwc_layer_to_surface_context(waydroid_hwc_composer_device_1 *pd
+         goto out;
+ 
+     surface_context.attach_buffer(*buf);
++    if (forward_acquire_fence) {
++        static bool logged = false;
++        if (!logged) {
++            logged = true;
++            ALOGI("explicit sync: forwarding acquire fences via zwp_linux_explicit_synchronization_v1");
++        }
++        zwp_linux_surface_synchronization_v1_set_acquire_fence(
++            surface_context.surface_sync, hwc_layer->acquireFenceFd);
++    }
+     apply_surface_damage(hwc_layer, surface_context);
+     surface_context.set_buffer_transform(hwc_transform_to_buffer_transform(hwc_layer->transform));
+ 
+diff --git a/hwcomposer/wayland-hwc.cpp b/hwcomposer/wayland-hwc.cpp
+index 8ef25db..1810036 100644
+--- a/hwcomposer/wayland-hwc.cpp
++++ b/hwcomposer/wayland-hwc.cpp
+@@ -1173,7 +1173,8 @@ window::create(struct display *display, bool use_subsurfaces, std::string appID,
+         !display->viewporter ||
+         property_get_bool("persist.waydroid.no_background_subsurface", false)) {
+         window->dedicated_background_surface = false;
+-        window->layers.emplace_back(window->surface, window->viewport);
++        auto *sync = display->explicit_sync ? zwp_linux_explicit_synchronization_v1_get_synchronization(display->explicit_sync, window->surface) : nullptr;
++        window->layers.emplace_back(window->surface, window->viewport, nullptr, sync);
+         wl_shm_pool_destroy(pool);
+         wl_surface_commit(window->surface);
+         return window;
+@@ -1199,18 +1200,26 @@ window::create(struct display *display, bool use_subsurfaces, std::string appID,
+     return window;
+ }
+ 
+-surface_context::surface_context(wl_surface *surface, wp_viewport *viewport) : surface(surface), viewport(viewport) {}
++surface_context::surface_context(wl_surface *surface, wp_viewport *viewport,
++                                 zwp_linux_surface_synchronization_v1 *surface_sync)
++    : surface(surface), viewport(viewport), surface_sync(surface_sync) {}
+ surface_context::~surface_context() {
++    if (surface_sync)
++        zwp_linux_surface_synchronization_v1_destroy(surface_sync);
+     if (viewport)
+         wp_viewport_destroy(viewport);
+     if (surface)
+         wl_surface_destroy(surface);
+ }
+-surface_context::surface_context(surface_context&& other) : surface(other.surface), viewport(other.viewport) {
++surface_context::surface_context(surface_context&& other)
++    : surface(other.surface), viewport(other.viewport), surface_sync(other.surface_sync) {
+     other.surface = nullptr;
+     other.viewport = nullptr;
++    other.surface_sync = nullptr;
+ }
+ surface_context& surface_context::operator=(surface_context&& rhs) {
++    if (surface_sync)
++        zwp_linux_surface_synchronization_v1_destroy(surface_sync);
+     if (viewport)
+         wp_viewport_destroy(viewport);
+     if (surface)
+@@ -1218,14 +1227,18 @@ surface_context& surface_context::operator=(surface_context&& rhs) {
+ 
+     surface = rhs.surface;
+     viewport = rhs.viewport;
++    surface_sync = rhs.surface_sync;
+ 
+     rhs.surface = nullptr;
+     rhs.viewport = nullptr;
++    rhs.surface_sync = nullptr;
+ 
+     return *this;
+ }
+ 
+-window::layer::layer(wl_surface *surface, wp_viewport *viewport, wl_subsurface *subsurface) : surface_context(surface, viewport), subsurface(subsurface) {}
++window::layer::layer(wl_surface *surface, wp_viewport *viewport, wl_subsurface *subsurface,
++                     zwp_linux_surface_synchronization_v1 *surface_sync)
++    : surface_context(surface, viewport, surface_sync), subsurface(subsurface) {}
+ window::layer::~layer() {
+     if (subsurface)
+         wl_subsurface_destroy(subsurface);
+@@ -1277,8 +1290,11 @@ window::layer& window::create_new_layer() {
+     wp_viewport *viewport = nullptr;
+     if (display->viewporter)
+         viewport = wp_viewporter_get_viewport(display->viewporter, surface);
++    zwp_linux_surface_synchronization_v1 *sync = nullptr;
++    if (display->explicit_sync)
++        sync = zwp_linux_explicit_synchronization_v1_get_synchronization(display->explicit_sync, surface);
+ 
+-    return layers.emplace_back(surface, viewport, subsurface);
++    return layers.emplace_back(surface, viewport, subsurface, sync);
+ }
+ 
+ static int
+@@ -2718,6 +2734,10 @@ registry_handle_global(void *data, struct wl_registry *registry,
+                   "compositor renders on the NVIDIA GPU", version);
+             d->present_path = (int)present_path::direct;
+         }
++    } else if (strcmp(interface, zwp_linux_explicit_synchronization_v1_interface.name) == 0) {
++        d->explicit_sync = (struct zwp_linux_explicit_synchronization_v1 *)wl_registry_bind(
++                registry, id, &zwp_linux_explicit_synchronization_v1_interface,
++                std::min<uint32_t>(version, 2U));
+     } else if (strcmp(interface, "zwp_tablet_manager_v2") == 0) {
+         d->tablet_manager = (struct zwp_tablet_manager_v2 *)wl_registry_bind(registry, id,
+                 &zwp_tablet_manager_v2_interface, 1);
+@@ -2959,6 +2979,9 @@ destroy_display(struct display *display)
+     display->windows.clear();
+     display->windows.reap();
+ 
++    if (display->explicit_sync)
++        zwp_linux_explicit_synchronization_v1_destroy(display->explicit_sync);
++
+     if (display->decoration_manager)
+         zxdg_decoration_manager_v1_destroy(display->decoration_manager);
+ 
+diff --git a/hwcomposer/wayland-hwc.h b/hwcomposer/wayland-hwc.h
+index a85fc7d..de8c502 100644
+--- a/hwcomposer/wayland-hwc.h
++++ b/hwcomposer/wayland-hwc.h
+@@ -58,6 +58,7 @@
+ #include <vendor/waydroid/task/1.0/IWaydroidTask.h>
+ #include <wayland-util.h>
+ #include <wayland-client.h>
++#include "linux-explicit-synchronization-unstable-v1-client-protocol.h"
+ 
+ #define EGL_EGLEXT_PROTOTYPES
+ #include <EGL/egl.h>
+@@ -177,9 +178,11 @@ BufferTransform hwc_transform_to_buffer_transform(uint32_t hwc_transform);
+ struct surface_context {
+     struct wl_surface *surface;
+     struct wp_viewport *viewport;
++    struct zwp_linux_surface_synchronization_v1 *surface_sync = nullptr;
+ 
+     surface_context() = default;
+-    surface_context(wl_surface *surface, wp_viewport *viewport);
++    surface_context(wl_surface *surface, wp_viewport *viewport,
++                    zwp_linux_surface_synchronization_v1 *surface_sync = nullptr);
+     ~surface_context();
+ 
+     surface_context(surface_context &&other);
+@@ -202,7 +205,8 @@ struct window {
+         struct zwp_locked_pointer_v1 *locked_pointer {};
+ 
+         layer() = default;
+-        layer(wl_surface *surface, wp_viewport *viewport, wl_subsurface *subsurface = nullptr);
++        layer(wl_surface *surface, wp_viewport *viewport, wl_subsurface *subsurface = nullptr,
++              zwp_linux_surface_synchronization_v1 *surface_sync = nullptr);
+         ~layer();
+ 
+         layer(layer &&other);
+@@ -393,6 +397,7 @@ struct display {
+     struct wp_viewporter *viewporter;
+     struct android_wlegl *android_wlegl;
+     struct zwp_linux_dmabuf_v1 *dmabuf;
++    struct zwp_linux_explicit_synchronization_v1 *explicit_sync;
+     struct xdg_wm_base *wm_base;
+     struct zwp_tablet_manager_v2* tablet_manager;
+     struct zwp_tablet_seat_v2 *tablet_seat;
+-- 
+2.56.1
+
