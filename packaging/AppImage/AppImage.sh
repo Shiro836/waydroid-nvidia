@@ -37,6 +37,7 @@ cp ./hooks/*.hook ./AppDir/bin
 
 ./quick-sharun \
     /usr/bin/waydroid                    \
+    /usr/lib/waydroid-nvidia             \
 	/usr/bin/waydroid-nvidia-setup       \
 	/usr/bin/nft                         \
 	/usr/lib/libnftables.so*             \
