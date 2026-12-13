@@ -176,7 +176,12 @@ else
 
 	if [ "$1" = waydroid-nvidia-setup ] && is_cmd waydroid-nvidia-setup; then
 		shift
-		_sudo_waydroid waydroid-nvidia-setup "$@"
+		# GOTTA CHECK
+		# if I can just do _sudo_waydroid waydroid-nvidia-setup "$@"
+
+		# Absolute path: sudo/pkexec drop APPDIR and PATH, and the setup locates the bundled
+		# waydroid-nvidia tree (AppDir/lib) relative to the script itself ($0).
+		_sudo_waydroid "$APPDIR/bin/waydroid-nvidia-setup" "$@"
 		exit $?
 	fi
 

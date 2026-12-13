@@ -1,0 +1,35 @@
+The setup script is written for the system package: it expects the
+waydroid-nvidia tree at /usr/lib/waydroid-nvidia and calls waydroid, lxc-info and
+python3 from PATH. The AppImage keeps the same tree under <AppDir>/lib and its
+tools in <AppDir>/bin and <AppDir>/shared/bin, and sudo/pkexec reset PATH, so the
+setup stopped with "guest missing" or "lxc-info is required". Locate the tree and
+the tool directories relative to the script itself; a system install still
+resolves to /usr. Applied by the PKGBUILD (APPIMAGE=1) to the installed setup
+script after package() installs it:
+(cd "$pkgdir/usr/bin" && patch -p1 < .../AppImage/patches/waydroid-nvidia-setup-appimage.patch)
+
+diff -ruN a/waydroid-nvidia-setup b/waydroid-nvidia-setup
+--- a/waydroid-nvidia-setup
++++ b/waydroid-nvidia-setup
+@@ -72,6 +72,21 @@
+ 
+ CFG=/var/lib/waydroid/waydroid.cfg
+ LIB=/usr/lib/waydroid-nvidia
++# The AppImage bundles the same tree at <AppDir>/lib/waydroid-nvidia, with this script in <AppDir>/bin.
++# Prefer the copy next to the script so the AppImage neither needs a system install nor mixes with one.
++_self=$0
++case "$_self" in */*) ;; *) _self=$(command -v -- "$_self" 2>/dev/null || printf '%s' "$_self") ;; esac
++_self=$(readlink -f -- "$_self" 2>/dev/null || printf '%s' "$_self")
++_bundled=$(cd -P -- "$(dirname -- "$_self")/../lib/waydroid-nvidia" 2>/dev/null && pwd) || _bundled=""
++if [ -n "$_bundled" ] && [ -d "$_bundled/guest" ]; then LIB=$_bundled; fi
++# The AppImage also ships the commands this setup calls in <AppDir>/bin and <AppDir>/shared/bin. Put them
++# first in PATH: sudo/pkexec reset it, and waydroid/lxc/python3 must be the AppImage's own copies.
++_selfdir=$(dirname -- "$_self")
++case "$_selfdir" in
++    */bin)
++        _shareddir=$(cd -P -- "$_selfdir/../shared/bin" 2>/dev/null && pwd) || _shareddir=""
++        if [ -n "$_shareddir" ]; then PATH=$_selfdir:$_shareddir:$PATH; export PATH; fi ;;
++esac
+ GUEST=$LIB/guest
+ NATIVE=$LIB/native
+ BUNDLE=$NATIVE/release

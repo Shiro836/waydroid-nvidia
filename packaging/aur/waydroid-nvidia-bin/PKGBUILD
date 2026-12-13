@@ -98,6 +98,8 @@ prepare() {
 
   if [[ "${APPIMAGE:-0}" == 1 ]]; then
     for p in "$startdir"/../../AppImage/patches/*.patch; do
+      # this one adapts waydroid-nvidia-setup, which package() installs; it is not part of the waydroid tree
+      [[ "${p##*/}" == waydroid-nvidia-setup-appimage.patch ]] && continue
       patch -p1 < "$p"
     done
   fi
@@ -160,6 +162,9 @@ package() {
   install -Dm644 wd-venus.service "$pkgdir/usr/lib/systemd/user/wd-venus.service"
   install -Dm644 waydroid-venus.tmpfiles "$pkgdir/usr/lib/tmpfiles.d/waydroid-venus.conf"
   install -Dm755 waydroid-nvidia-setup "$pkgdir/usr/bin/waydroid-nvidia-setup"
+  if [[ "${APPIMAGE:-0}" == 1 ]]; then
+    ( cd "$pkgdir/usr/bin" && patch -p1 < "$startdir"/../../AppImage/patches/waydroid-nvidia-setup-appimage.patch )
+  fi
   # udmabuf access for the seated user (wd-venus CPU-mappable gralloc buffers)
   install -Dm644 waydroid-nvidia.rules "$pkgdir/usr/lib/udev/rules.d/70-waydroid-nvidia.rules"
   install -Dm644 waydroid-nvidia-gpu.rules "$pkgdir/usr/lib/udev/rules.d/70-waydroid-nvidia-gpu.rules"
